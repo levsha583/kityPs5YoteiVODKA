@@ -1,0 +1,5867 @@
+#include "common/profiler.h"
+#include "graphics/host_gpu/renderer/perfCounters.h"
+#include "kernel/memory.h"
+#include "kernel/memoryTrace.h"
+#include "kernel/pthread.h"
+
+#include "common/assert.h"
+#include "common/liveAb.h"
+#include "common/logging/log.h"
+#include "common/stringUtils.h"
+#include "common/threads.h"
+#include "common/virtualMemory.h"
+#include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/debugSample.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "libs/errno.h"
+#include "libs/libs.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <xmmintrin.h>
+#include <magic_enum.hpp>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h> // IWYU pragma: keep
+#ifndef MEM_RESERVE_PLACEHOLDER
+#define MEM_RESERVE_PLACEHOLDER 0x00040000
+#endif
+#ifndef MEM_REPLACE_PLACEHOLDER
+#define MEM_REPLACE_PLACEHOLDER 0x00004000
+#endif
+#ifndef MEM_PRESERVE_PLACEHOLDER
+#define MEM_PRESERVE_PLACEHOLDER 0x00000002
+#endif
+#ifndef MEM_COALESCE_PLACEHOLDERS
+#define MEM_COALESCE_PLACEHOLDERS 0x00000001
+#endif
+#elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
+namespace Libs::Graphics {
+} // namespace Libs::Graphics
+
+namespace Libs::LibKernel::Memory {
+
+namespace VirtualMemory = Common::VirtualMemory;
+
+LIB_NAME("libkernel", "libkernel");
+
+constexpr int PROT_CPU_READ  = 0x01;
+constexpr int PROT_CPU_WRITE = 0x02;
+constexpr int PROT_CPU_EXEC  = 0x04;
+constexpr int PROT_GPU_READ  = 0x10;
+constexpr int PROT_GPU_WRITE = 0x20;
+
+enum class GpuAccessMode { NoAccess, Read, Write, ReadWrite };
+
+constexpr uint64_t PAGE_TABLE_POOL_SIZE   = 4ull * 1024ull * 1024ull * 1024ull;
+constexpr uint64_t PAGE_TABLE_GRANULARITY = 2ull * 1024ull * 1024ull;
+constexpr int      PAGE_TABLE_POOL_ENTRIES =
+    static_cast<int>(PAGE_TABLE_POOL_SIZE / PAGE_TABLE_GRANULARITY);
+constexpr uint64_t DEFAULT_FLEXIBLE_MEMORY_SIZE = 1ull * 1024ull * 1024ull * 1024ull;
+
+static uint64_t                      g_flexible_memory_size        = DEFAULT_FLEXIBLE_MEMORY_SIZE;
+static bool                          g_flexible_memory_size_frozen = false;
+static Graphics::RenderContext*       g_gpu_resources               = nullptr;
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+static void (*g_test_gpu_range)(bool, uint64_t, size_t) = nullptr;
+#endif
+
+static Graphics::RenderContext& GetGpuResources() {
+	EXIT_IF(g_gpu_resources == nullptr);
+	return *g_gpu_resources;
+}
+
+static bool IsGpuAddressRange(uint64_t vaddr, uint64_t size) {
+	return Graphics::GuestRange {vaddr, size}.Valid();
+}
+
+static thread_local Graphics::RangeSet t_batch_preunmapped;
+static thread_local bool               t_batch_preunmapped_active = false;
+
+static void MapGpuRange(uint64_t vaddr, uint64_t size) {
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+	if (g_test_gpu_range != nullptr) g_test_gpu_range(true, vaddr, size);
+#endif
+	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
+		return;
+	}
+	if (t_batch_preunmapped_active && !t_batch_preunmapped.Empty()) {
+		t_batch_preunmapped.Subtract(vaddr, size);
+	}
+	GetGpuResources().MapMemory(vaddr, size);
+}
+
+// M109 crash report: the last guest unmaps, so an invalid-address exit can tell a range the game unmapped moments ago
+// (GPU work recorded after the game freed its memory) from one that was never mapped.
+// The caller of a GPU-side unmap: a real unmap, or a map (or reserve) that unmaps what it replaces.
+enum class UnmapCaller : uint32_t { MapReplace, MapOther, Unmap, Reserve, Other };
+struct RecentUnmap {
+	uint64_t vaddr   = 0;
+	uint64_t size    = 0;
+	uint64_t time_us = 0;
+	uint32_t frame   = 0;
+	uint32_t caller  = 0; // UnmapCaller
+};
+static std::mutex                    g_recent_unmaps_mutex;
+static std::array<RecentUnmap, 8192> g_recent_unmaps;
+static uint64_t                     g_recent_unmaps_count = 0;
+
+static uint64_t SteadyMicroseconds() {
+	return static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+static void NoteRecentUnmap(uint64_t vaddr, uint64_t size, UnmapCaller caller) {
+	std::scoped_lock lock(g_recent_unmaps_mutex);
+	g_recent_unmaps[g_recent_unmaps_count++ % g_recent_unmaps.size()] = {
+	    vaddr, size, SteadyMicroseconds(), Graphics::DebugPresentCount().load(), static_cast<uint32_t>(caller)};
+}
+
+static void ReportRecentUnmaps(uint64_t vaddr, uint64_t size) {
+	std::scoped_lock lock(g_recent_unmaps_mutex);
+	const auto now   = SteadyMicroseconds();
+	const auto first = g_recent_unmaps_count > g_recent_unmaps.size() ? g_recent_unmaps_count - g_recent_unmaps.size() : 0;
+	uint32_t   found = 0;
+	for (auto i = g_recent_unmaps_count; i > first && found < 8u; i--) {
+		const auto& unmap = g_recent_unmaps[(i - 1) % g_recent_unmaps.size()];
+		if (unmap.vaddr >= vaddr + size || vaddr >= unmap.vaddr + unmap.size) continue;
+		found++;
+		std::fprintf(stderr, "INVALID_ADDRESS_RECENT_UNMAP range=0x%016llx+0x%llx by=%s %.1f ms ago at frame %u (now %u)\n",
+		             static_cast<unsigned long long>(unmap.vaddr), static_cast<unsigned long long>(unmap.size),
+		             std::string(magic_enum::enum_name(static_cast<UnmapCaller>(unmap.caller))).c_str(),
+		             static_cast<double>(now - unmap.time_us) / 1000.0, unmap.frame, Graphics::DebugPresentCount().load());
+	}
+	if (found == 0)
+		std::fprintf(stderr, "INVALID_ADDRESS_RECENT_UNMAP none of the last %llu unmaps overlaps 0x%016llx+0x%llx\n",
+		             static_cast<unsigned long long>(g_recent_unmaps_count - first), static_cast<unsigned long long>(vaddr),
+		             static_cast<unsigned long long>(size));
+	std::fprintf(stderr, "INVALID_ADDRESS_RANGE_STATE reserved_or_committed_bytes=0x%llx of 0x%llx\n",
+	             static_cast<unsigned long long>(TryClampReservedRangeSize(vaddr, size)),
+	             static_cast<unsigned long long>(size));
+}
+
+// AWARIA-WCZYTYWANIE-2026-11-08: on Windows a MAP_FIXED map (or a reserve) over memory that is still mapped goes through
+// ReplaceFixedRangeWithReserved, which unmaps the old views before the new view exists: for that moment the range is a
+// placeholder, and RenderContext no longer lists it (UnmapGpuRange ran first), so another thread's access faults and
+// HandleGpuFault refuses it. On the PS5 such a map replaces the old one atomically (the Linux path keeps the old view
+// until mmap replaces it, 46900d804). The replacement in progress: [begin, end) (begin 0: none) and the thread doing it;
+// written under g_memory_operation_mutex, read by the fault handler and the fatal report.
+struct ReplaceGap {
+	std::atomic<uint64_t> begin {0};
+	std::atomic<uint64_t> end {0};
+	std::atomic<uint64_t> owner {0};
+	std::atomic<uint64_t> opened {0};
+};
+static ReplaceGap       g_replace_gap;
+static thread_local int t_replace_gap_scopes = 0;
+
+static uint64_t ThisThreadKey() {
+	static thread_local const char key = 0;
+	return reinterpret_cast<uint64_t>(&key);
+}
+
+// One map or reserve call that may replace mapped memory: a gap opened inside it (OpenReplaceGap) is closed when the
+// outermost such call of the thread returns, after the new view and its MapGpuRange, or after the rollback.
+class ReplaceGapScope {
+public:
+	ReplaceGapScope() { t_replace_gap_scopes++; }
+	~ReplaceGapScope() {
+		if (--t_replace_gap_scopes == 0 && g_replace_gap.owner.load(std::memory_order_relaxed) == ThisThreadKey()) {
+			g_replace_gap.begin.store(0, std::memory_order_release);
+			g_replace_gap.owner.store(0, std::memory_order_release);
+		}
+	}
+	ReplaceGapScope(const ReplaceGapScope&)            = delete;
+	ReplaceGapScope& operator=(const ReplaceGapScope&) = delete;
+};
+
+static void OpenReplaceGap(uint64_t start, uint64_t size) {
+	if (t_replace_gap_scopes == 0) return; // not inside a map call: nothing waits for it
+	g_replace_gap.owner.store(ThisThreadKey(), std::memory_order_relaxed);
+	g_replace_gap.end.store(start + size, std::memory_order_relaxed);
+	g_replace_gap.begin.store(start, std::memory_order_release);
+	g_replace_gap.opened.fetch_add(1, std::memory_order_relaxed);
+}
+
+// The replacement in progress covers vaddr.
+static bool InReplaceGap(uint64_t vaddr) {
+	for (;;) {
+		const auto begin = g_replace_gap.begin.load(std::memory_order_acquire);
+		if (begin == 0 || vaddr < begin) return false;
+		const auto end = g_replace_gap.end.load(std::memory_order_acquire);
+		if (g_replace_gap.begin.load(std::memory_order_acquire) == begin) return vaddr < end;
+	}
+}
+
+// KYTY_FIX_REPLACE_GAP=1 (test switch, default 0): an access that faults inside the replacement in progress, on a thread
+// other than the replacing one and the GPU thread, waits until the replacement is done (at most 5 s) and runs again - what
+// the PS5's atomic replace gives that thread. The replacing thread needs neither (it waits for the GPU thread only in
+// UnmapGpuRange, before the old views go). Any other refused access ends as before.
+static bool ReplaceGapFixEnabled() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_FIX_REPLACE_GAP");
+		const bool  v     = value != nullptr && value[0] == '1';
+		if (v) std::fprintf(stderr, "FIX_REPLACE_GAP enabled\n");
+		return v;
+	}();
+	return on;
+}
+
+// The replacement state when the renderer refused this thread's last access (ReportUnhandledFaultPage prints it: by the
+// time the report runs the replacement has most likely finished).
+struct RefusalSnapshot {
+	bool     taken  = false;
+	bool     in_gap = false;
+	bool     owner  = false;
+	uint64_t begin  = 0;
+	uint64_t end    = 0;
+	uint64_t opened = 0;
+};
+static thread_local RefusalSnapshot t_refusal;
+
+static void NoteRefusal(uint64_t vaddr) noexcept {
+	t_refusal.taken  = true;
+	t_refusal.in_gap = InReplaceGap(vaddr);
+	t_refusal.owner  = g_replace_gap.owner.load(std::memory_order_acquire) == ThisThreadKey();
+	t_refusal.begin  = g_replace_gap.begin.load(std::memory_order_acquire);
+	t_refusal.end    = g_replace_gap.end.load(std::memory_order_acquire);
+	t_refusal.opened = g_replace_gap.opened.load(std::memory_order_relaxed);
+}
+
+static bool WaitReplaceGap(uint64_t vaddr) noexcept {
+	if (!ReplaceGapFixEnabled() || !InReplaceGap(vaddr) ||
+	    g_replace_gap.owner.load(std::memory_order_acquire) == ThisThreadKey() || Graphics::GuestGpu::IsGpuThread()) {
+		return false;
+	}
+	const auto start = std::chrono::steady_clock::now();
+	uint32_t   spins = 0;
+	while (InReplaceGap(vaddr)) {
+		if (std::chrono::steady_clock::now() - start > std::chrono::seconds(5)) {
+			std::fprintf(stderr, "FIX_REPLACE_GAP timeout addr=0x%016llx\n", static_cast<unsigned long long>(vaddr));
+			return false;
+		}
+		if (++spins < 64u) {
+			std::this_thread::yield();
+		} else {
+			std::this_thread::sleep_for(std::chrono::microseconds(100));
+		}
+	}
+	static std::atomic<uint64_t> waits {0};
+	const auto                   n = waits.fetch_add(1, std::memory_order_relaxed) + 1u;
+	if (n <= 16u || (n & 1023u) == 0u) {
+		const auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+		std::fprintf(stderr, "FIX_REPLACE_GAP waited addr=0x%016llx us=%lld n=%llu frame=%u\n",
+		             static_cast<unsigned long long>(vaddr), static_cast<long long>(us), static_cast<unsigned long long>(n),
+		             Graphics::DebugPresentCount().load());
+	}
+	return true;
+}
+
+static thread_local const ClampContext* t_clamp_context = nullptr;
+
+ClampContextScope::ClampContextScope(const ClampContext& context): m_previous(t_clamp_context) {
+	t_clamp_context = &context;
+}
+
+ClampContextScope::~ClampContextScope() {
+	t_clamp_context = m_previous;
+}
+
+static void UnmapGpuRange(uint64_t vaddr, uint64_t size, UnmapCaller caller) {
+	NoteRecentUnmap(vaddr, size, caller); // M109 crash report
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+	if (g_test_gpu_range != nullptr) g_test_gpu_range(false, vaddr, size);
+#endif
+	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
+		return;
+	}
+	if (t_batch_preunmapped_active && !t_batch_preunmapped.Empty()) {
+		if (t_batch_preunmapped.Contains(vaddr, size)) {
+			t_batch_preunmapped.Subtract(vaddr, size);
+			return;
+		}
+		t_batch_preunmapped.Subtract(vaddr, size);
+	}
+	GetGpuResources().UnmapMemory(vaddr, size);
+}
+
+static void UnmapGpuRange(uint64_t vaddr, uint64_t size) {
+	UnmapGpuRange(vaddr, size, UnmapCaller::Other);
+}
+
+static bool DecodeMemoryProtection(int prot, VirtualMemory::Mode* mode, GpuAccessMode* gpu_mode) {
+	EXIT_IF(mode == nullptr);
+	EXIT_IF(gpu_mode == nullptr);
+
+	bool cpu_read  = (prot & PROT_CPU_READ) != 0;
+	bool cpu_write = (prot & PROT_CPU_WRITE) != 0;
+	bool cpu_exec  = (prot & PROT_CPU_EXEC) != 0;
+	bool gpu_read  = (prot & PROT_GPU_READ) != 0;
+	bool gpu_write = (prot & PROT_GPU_WRITE) != 0;
+
+	if ((prot &
+	     (PROT_CPU_READ | PROT_CPU_WRITE | PROT_CPU_EXEC | PROT_GPU_READ | PROT_GPU_WRITE)) == 0 &&
+	    prot != 0) {
+		return false;
+	}
+
+	if (gpu_read && gpu_write) {
+		*gpu_mode = GpuAccessMode::ReadWrite;
+	} else if (gpu_read) {
+		*gpu_mode = GpuAccessMode::Read;
+	} else if (gpu_write) {
+		*gpu_mode = GpuAccessMode::Write;
+	} else {
+		*gpu_mode = GpuAccessMode::NoAccess;
+	}
+
+	bool host_read  = cpu_read || gpu_read;
+	bool host_write = cpu_write || gpu_write;
+
+	if (host_write) {
+		host_read = true;
+	}
+
+	*mode = VirtualMemory::Mode::NoAccess;
+	if (cpu_exec) {
+		*mode = (host_write ? VirtualMemory::Mode::ExecuteReadWrite
+		                    : (host_read ? VirtualMemory::Mode::ExecuteRead
+		                                 : VirtualMemory::Mode::Execute));
+	} else if (host_write) {
+		*mode = VirtualMemory::Mode::ReadWrite;
+	} else if (host_read) {
+		*mode = VirtualMemory::Mode::Read;
+	}
+
+	return true;
+}
+
+static void CopyVirtualRangeName(char* dst, const char* name) {
+	EXIT_IF(dst == nullptr);
+
+	std::memset(dst, 0, KERNEL_MAXIMUM_NAME_LENGTH);
+
+	if (name != nullptr) {
+		std::strncpy(dst, name, KERNEL_MAXIMUM_NAME_LENGTH - 1);
+	}
+}
+
+static bool VirtualRangesOverlap(uint64_t left_start, uint64_t left_size, uint64_t right_start,
+                                 uint64_t right_size) {
+	if (left_size == 0 || right_size == 0) {
+		return false;
+	}
+
+	auto left_end = (UINT64_MAX - left_start < left_size ? UINT64_MAX : left_start + left_size);
+	auto right_end =
+	    (UINT64_MAX - right_start < right_size ? UINT64_MAX : right_start + right_size);
+
+	return left_start < right_end && right_start < left_end;
+}
+
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+static uint32_t        g_test_backing_store_unmaps_before_failure = UINT32_MAX;
+static callback_func_t g_test_before_backing_map                   = nullptr;
+static callback_func_t g_test_backing_read                         = nullptr;
+#endif
+
+#include "memoryAddressSpace.inc"
+
+enum class VirtualRangeType {
+	Reserved,
+	PoolReserved,
+	Direct,
+	Flexible,
+	Pooled,
+	Stack,
+	Code,
+	Runtime,
+};
+
+static bool IsReservedRangeType(VirtualRangeType type) {
+	return type == VirtualRangeType::Reserved || type == VirtualRangeType::PoolReserved;
+}
+
+static bool IsPooledRangeType(VirtualRangeType type) {
+	return type == VirtualRangeType::Pooled || type == VirtualRangeType::PoolReserved;
+}
+
+static bool IsCommittedRangeType(VirtualRangeType type) {
+	return !IsReservedRangeType(type);
+}
+
+static bool IsPrivateCommittedRangeType(VirtualRangeType type) {
+	return type == VirtualRangeType::Stack || type == VirtualRangeType::Code ||
+	       type == VirtualRangeType::Runtime;
+}
+
+// Based on TheCruZ/KytyPS5-GTA daaf45201 (memory.cpp), GPL-2.0.
+// One bit per committed 4 KiB page of the GPU-visible address windows ([0, 1 TiB) and the
+// extended window), so that the GPU threads clamp the buffers they bind without a lock: a
+// streaming game changes its mappings many times per frame. Pages change under the owner's lock;
+// leaves are allocated on first use and live as long as the map. A query racing with a change
+// orders as if it preceded or followed it.
+class CommittedPageMap {
+public:
+	static constexpr uint64_t Unknown = UINT64_MAX;
+
+	CommittedPageMap() = default;
+	~CommittedPageMap() {
+		for (auto& leaf: m_leaves) {
+			delete[] leaf.load(std::memory_order_relaxed);
+		}
+	}
+	KYTY_CLASS_NO_COPY(CommittedPageMap);
+
+	// Owner's lock held.
+	void Set(uint64_t start, uint64_t size, bool committed) {
+		if (size == 0) {
+			return;
+		}
+		uint64_t first = 0;
+		uint64_t end   = 0;
+		if (((start | size) & PageMask) != 0 || !PageSpan(start, size, &first, &end)) {
+			// Not page aligned, or outside the windows: such queries take the slow path.
+			if (((start | size) & PageMask) != 0) {
+				m_imprecise.store(true, std::memory_order_relaxed);
+			}
+			return;
+		}
+		for (auto page = first; page < end;) {
+			const auto leaf_end = std::min(end, (page / LeafPages + 1) * LeafPages);
+			auto*      words    = Leaf(page / LeafPages, committed);
+			for (; words != nullptr && page < leaf_end;) {
+				const auto bit   = page % 64u;
+				const auto count = std::min<uint64_t>(64u - bit, leaf_end - page);
+				const auto mask  = (count == 64u ? ~uint64_t {0} : ((uint64_t {1} << count) - 1u))
+				                   << bit;
+				auto&      word  = words[(page % LeafPages) / 64u];
+				if (committed) {
+					word.fetch_or(mask, std::memory_order_release);
+				} else {
+					word.fetch_and(~mask, std::memory_order_release);
+				}
+				page += count;
+			}
+			page = leaf_end;
+		}
+	}
+
+	// How many bytes from `address` (at most `size`) lie in contiguous committed pages, or
+	// Unknown when the map cannot tell.
+	[[nodiscard]] uint64_t CommittedRun(uint64_t address, uint64_t size) const {
+		uint64_t first = 0;
+		uint64_t end   = 0;
+		if (m_imprecise.load(std::memory_order_relaxed) || size == 0 || size > LowerSize ||
+		    !PageSpan(address & ~PageMask, ((address & PageMask) + size + PageMask) & ~PageMask,
+		              &first, &end)) {
+			return Unknown;
+		}
+		for (auto page = first; page < end;) {
+			const auto* words = m_leaves[page / LeafPages].load(std::memory_order_acquire);
+			const auto  bit   = page % 64u;
+			const auto  count = std::min<uint64_t>(64u - bit, end - page);
+			const auto word = words == nullptr
+			                      ? 0
+			                      : words[(page % LeafPages) / 64u].load(std::memory_order_acquire);
+			// The first page of the run that is not committed.
+			const auto missing =
+			    ~(word >> bit) & (count == 64u ? ~uint64_t {0} : ((uint64_t {1} << count) - 1u));
+			if (missing != 0) {
+				const auto run_end = (page + static_cast<uint64_t>(std::countr_zero(missing)))
+				                     << PageBits;
+				const auto base    = WindowBase(address);
+				return run_end + base <= address ? 0 : run_end + base - address;
+			}
+			page += count;
+		}
+		return size;
+	}
+
+private:
+	static constexpr uint64_t PageBits       = 12;
+	static constexpr uint64_t PageMask       = (uint64_t {1} << PageBits) - 1u;
+	static constexpr uint64_t LowerSize      = uint64_t {1} << 40u;
+	static constexpr uint64_t LeafPages      = uint64_t {1} << 19u; // 2 GiB, 64 KiB of bits
+	static constexpr uint64_t LowerLeaves    = (LowerSize >> PageBits) / LeafPages;
+	static constexpr uint64_t ExtendedLeaves = (kExtendedMemorySize >> PageBits) / LeafPages;
+
+	// Window-relative pages: the extended window follows the lower one.
+	static uint64_t WindowBase(uint64_t address) {
+		return address < LowerSize ? 0 : kExtendedMemoryBase - LowerSize;
+	}
+	static bool PageSpan(uint64_t start, uint64_t size, uint64_t* first, uint64_t* end) {
+		if (size > UINT64_MAX - start) {
+			return false;
+		}
+		const auto finish = start + size;
+		if (finish <= LowerSize) {
+			*first = start >> PageBits;
+			*end   = finish >> PageBits;
+			return true;
+		}
+		if (start >= kExtendedMemoryBase && finish <= kExtendedMemoryBase + kExtendedMemorySize) {
+			*first = (start - kExtendedMemoryBase + LowerSize) >> PageBits;
+			*end   = (finish - kExtendedMemoryBase + LowerSize) >> PageBits;
+			return true;
+		}
+		return false;
+	}
+
+	std::atomic<uint64_t>* Leaf(uint64_t index, bool create) {
+		auto* leaf = m_leaves[index].load(std::memory_order_relaxed);
+		if (leaf == nullptr && create) {
+			leaf = new std::atomic<uint64_t>[LeafPages / 64u] {};
+			m_leaves[index].store(leaf, std::memory_order_release);
+		}
+		return leaf;
+	}
+
+	std::array<std::atomic<std::atomic<uint64_t>*>, LowerLeaves + ExtendedLeaves> m_leaves {};
+	std::atomic_bool m_imprecise {false};
+};
+
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+static bool g_test_fail_next_range_replace = false;
+#endif
+
+// Project 15 (KYTY_CHECK_CLAMP_SEQLOCK=2: the check): VirtualRanges::ClampRangeSizeAt's answers - lock-free (fast), under the lock
+// (locked; after the map could not tell: unknown, a change in progress: in_change, a change meanwhile: changed) and, with
+// =2, the fast answers checked against the locked one and the different ones. PERF clamp_ahead every 8M calls.
+struct ClampAheadStats {
+	std::atomic<uint64_t> calls {0}, fast {0}, locked {0}, unknown {0}, in_change {0}, changed {0}, checked {0}, different {0};
+	std::atomic<uint32_t> logged {0};
+};
+static ClampAheadStats g_clamp_ahead_stats;
+static void            ClampAheadReport() {
+	static const bool perf = std::getenv("KYTY_TRACE_PERF") != nullptr;
+	auto&             st   = g_clamp_ahead_stats;
+	if (!perf || ((st.calls.fetch_add(1, std::memory_order_relaxed) + 1) & ((1u << 23u) - 1u)) != 0) return;
+	const auto get = [](const std::atomic<uint64_t>& a) { return static_cast<unsigned long long>(a.load(std::memory_order_relaxed)); };
+	std::fprintf(stderr, "PERF clamp_ahead calls=%llu fast=%llu locked=%llu unknown=%llu in_change=%llu changed=%llu checked=%llu different=%llu\n",
+	             get(st.calls), get(st.fast), get(st.locked), get(st.unknown), get(st.in_change), get(st.changed), get(st.checked),
+	             get(st.different));
+}
+
+class VirtualRanges {
+public:
+	struct Range {
+		uint64_t         start          = 0;
+		uint64_t         size           = 0;
+		uint64_t         offset         = 0;
+		int              protection     = 0;
+		int              memory_type    = 0;
+		VirtualRangeType type           = VirtualRangeType::Reserved;
+		bool             disallow_merge = false;
+		char             name[KERNEL_MAXIMUM_NAME_LENGTH];
+	};
+
+	using RangeMap = std::map<uint64_t, Range>;
+	using RangeIt  = RangeMap::iterator;
+	using RangeCIt = RangeMap::const_iterator;
+
+	bool Add(uint64_t start, uint64_t size, uint64_t offset, int protection, int memory_type,
+	         VirtualRangeType type, const char* name, bool disallow_merge = false) {
+		Common::LockGuard lock(m_mutex);
+		const ChangeScope change(*this);
+		if (start == 0 || size == 0 || size > UINT64_MAX - start) return false;
+		auto position = m_ranges.lower_bound(start);
+		if ((position != m_ranges.end() &&
+		     VirtualRangesOverlap(start, size, position->second.start, position->second.size)) ||
+		    (position != m_ranges.begin() &&
+		     VirtualRangesOverlap(start, size, std::prev(position)->second.start,
+		                          std::prev(position)->second.size))) {
+			return false;
+		}
+		Range r {};
+		r.start          = start;
+		r.size           = size;
+		r.offset         = offset;
+		r.protection     = protection;
+		r.memory_type    = memory_type;
+		r.type           = type;
+		r.disallow_merge = disallow_merge;
+		CopyVirtualRangeName(r.name, name);
+		auto inserted = m_ranges.emplace_hint(position, start, r);
+		MergeAroundUnlocked(inserted);
+		if (IsCommittedRangeType(type)) m_committed.Set(start, size, true);
+		return true;
+	}
+
+	bool Remove(uint64_t start, uint64_t size) {
+		Common::LockGuard lock(m_mutex);
+		const ChangeScope change(*this);
+		m_committed.Set(start, size, false);
+		auto position = m_ranges.lower_bound(start);
+		if (position != m_ranges.end() && position->second.start == start && position->second.size == size) {
+			m_ranges.erase(position);
+			return true;
+		}
+		auto at      = m_ranges.end();
+		auto removed = RemoveUnlocked(start, size, &at);
+		if (removed && !m_ranges.empty()) {
+			auto merge_begin = at;
+			if (merge_begin != m_ranges.begin()) --merge_begin;
+			auto merge_end = at;
+			for (int step = 0; step < 2 && merge_end != m_ranges.end(); ++step) ++merge_end;
+			MergeSpanUnlocked(merge_begin, merge_end);
+		}
+		return removed;
+	}
+
+	bool HasOverlap(uint64_t start, uint64_t size) {
+		Common::LockGuard lock(m_mutex);
+		return FindOverlap(start, size) != nullptr;
+	}
+
+	bool QueryOverlap(uint64_t start, uint64_t size, Range* out) {
+		EXIT_IF(out == nullptr);
+		Common::LockGuard lock(m_mutex);
+		const auto* overlap = FindOverlap(start, size);
+		if (overlap == nullptr) return false;
+		*out = *overlap;
+		return true;
+	}
+
+	bool ReleaseReserved(uint64_t start, uint64_t size) {
+		Common::LockGuard lock(m_mutex);
+		const ChangeScope change(*this);
+		auto position = m_ranges.lower_bound(start);
+		if (position != m_ranges.end() && position->second.start == start && position->second.size == size &&
+		    IsReservedRangeType(position->second.type)) {
+			m_ranges.erase(position);
+		}
+		return true;
+	}
+
+	bool ReplaceSpan(uint64_t start, uint64_t size, VirtualRangeType expected_type,
+	                 uint64_t offset, int protection, int memory_type, VirtualRangeType type,
+	                 const char* name, bool disallow_merge = false) {
+		Common::LockGuard lock(m_mutex);
+		const ChangeScope change(*this);
+		if (start == 0 || size == 0 || size > UINT64_MAX - start) return false;
+		auto       current = start;
+		const auto end     = start + size;
+		while (current < end) {
+			const Range* candidate = ContainingUnlocked(current);
+			if (candidate != nullptr && candidate->type != expected_type) candidate = nullptr;
+			if (candidate == nullptr) return false;
+			current = std::min(end, End(candidate->start, candidate->size));
+		}
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+		if (g_test_fail_next_range_replace) {
+			g_test_fail_next_range_replace = false;
+			return false;
+		}
+#endif
+		Range replacement {};
+		replacement.start          = start;
+		replacement.size           = size;
+		replacement.offset         = offset;
+		replacement.protection     = protection;
+		replacement.memory_type    = memory_type;
+		replacement.type           = type;
+		replacement.disallow_merge = disallow_merge;
+		CopyVirtualRangeName(replacement.name, name);
+		RemoveUnlocked(start, size);
+		auto inserted = m_ranges.emplace(start, replacement).first;
+		MergeAroundUnlocked(inserted);
+		m_committed.Set(start, size, IsCommittedRangeType(type));
+		return true;
+	}
+
+	void Rename(uint64_t start, uint64_t size, const char* name) {
+		Common::LockGuard lock(m_mutex);
+		const ChangeScope change(*this);
+		auto position = m_ranges.lower_bound(start);
+		if (position != m_ranges.end() && position->second.start == start && position->second.size == size) {
+			CopyVirtualRangeName(position->second.name, name);
+			MergeAroundUnlocked(position);
+			return;
+		}
+		EditUnlocked(start, size, [name](Range* r) { CopyVirtualRangeName(r->name, name); });
+	}
+
+	void Protect(uint64_t start, uint64_t size, int protection) {
+		Common::LockGuard lock(m_mutex);
+		const ChangeScope change(*this);
+		EditUnlocked(start, size, [protection](Range* r) { r->protection = protection; });
+	}
+
+	bool Query(uint64_t addr, int flags, Range* out) {
+		EXIT_IF(out == nullptr);
+		Common::LockGuard lock(m_mutex);
+		auto next = m_ranges.upper_bound(addr);
+		if (next != m_ranges.begin()) {
+			auto current = std::prev(next);
+			if (addr < End(current->second.start, current->second.size)) {
+				*out = current->second;
+				return true;
+			}
+		}
+		if (flags != 1 || next == m_ranges.end()) return false;
+		*out = next->second;
+		return true;
+	}
+
+	bool QuerySpan(uint64_t start, uint64_t size, std::vector<Range>* out) {
+		EXIT_IF(out == nullptr);
+		Common::LockGuard lock(m_mutex);
+		out->clear();
+		if (start == 0 || size == 0 || size > UINT64_MAX - start) return false;
+		auto first = m_ranges.upper_bound(start);
+		if (first != m_ranges.begin()) --first;
+		return QuerySpanFrom(m_ranges, first, start, size, out);
+	}
+
+	void QueryCommittedSubranges(uint64_t start, uint64_t size, std::vector<Graphics::GuestRange>* out) {
+		EXIT_IF(out == nullptr);
+		if (start == 0 || size == 0 || size > UINT64_MAX - start) return;
+		Common::LockGuard lock(m_mutex);
+		const auto        end = start + size;
+		auto              it  = m_ranges.upper_bound(start);
+		if (it != m_ranges.begin()) --it;
+		for (; it != m_ranges.end() && it->second.start < end; ++it) {
+			const auto& r = it->second;
+			if (!IsCommittedRangeType(r.type)) continue;
+			const auto r_end   = End(r.start, r.size);
+			const auto s_start = std::max(start, r.start);
+			const auto s_end   = std::min(end, r_end);
+			if (s_start < s_end) out->push_back(Graphics::GuestRange {s_start, s_end - s_start});
+		}
+	}
+	// Like ClampRangeSize, over every range type (reserved included), without the committed-run cache.
+	uint64_t ClampReservedRangeSize(uint64_t virtual_addr, uint64_t size) {
+		if (virtual_addr == 0 || size == 0 || size > UINT64_MAX - virtual_addr) return 0;
+		Common::LockGuard lock(m_mutex);
+		auto              vma = m_ranges.upper_bound(virtual_addr);
+		if (vma == m_ranges.begin()) return 0;
+		--vma;
+		const auto vma_end = End(vma->second.start, vma->second.size);
+		if (virtual_addr < vma->second.start || virtual_addr >= vma_end) return 0;
+		uint64_t clamped_size = std::min(size, vma_end - virtual_addr);
+		uint64_t expected     = virtual_addr + clamped_size;
+		++vma;
+		while (vma != m_ranges.end() && vma->second.start == expected && clamped_size < size) {
+			const auto chunk = std::min(size - clamped_size, vma->second.size);
+			clamped_size += chunk;
+			expected += chunk;
+			++vma;
+		}
+		return clamped_size;
+	}
+
+	uint64_t ClampRangeSize(uint64_t virtual_addr, uint64_t size) {
+		if (virtual_addr == 0 || size == 0 || size > UINT64_MAX - virtual_addr) return 0;
+		const auto run = m_committed.CommittedRun(virtual_addr, size);
+		return run != CommittedPageMap::Unknown ? run : ClampRangeSizeLocked(virtual_addr, size);
+	}
+
+	uint64_t ClampRangeSizeLocked(uint64_t virtual_addr, uint64_t size) {
+		Common::LockGuard lock(m_mutex);
+		auto              vma = m_ranges.upper_bound(virtual_addr);
+		if (vma == m_ranges.begin()) return 0;
+		--vma;
+		const auto vma_end = End(vma->second.start, vma->second.size);
+		if (virtual_addr < vma->second.start || virtual_addr >= vma_end ||
+		    !IsCommittedRangeType(vma->second.type)) return 0;
+		uint64_t clamped_size = std::min(size, vma_end - virtual_addr);
+		uint64_t expected     = virtual_addr + clamped_size;
+		++vma;
+		while (vma != m_ranges.end() && vma->second.start == expected && IsCommittedRangeType(vma->second.type) &&
+		       clamped_size < size) {
+			const auto chunk = std::min(size - clamped_size, vma->second.size);
+			clamped_size += chunk;
+			expected += chunk;
+			++vma;
+		}
+		return clamped_size;
+	}
+	// The resolve thread's lookups (any thread): ClampRangeSize's search, under the lock and without its memo, and the
+	// generation of the ranges it searched (every change bumps it under the lock first). Project 15 (the only path since
+	// 10.11: 612M answers checked, 0 different; live A/B in the noise): first the page map's answer without the lock
+	// (ClampRangeSize's, which the execution thread takes), valid when the generation was even and the same before and
+	// after it; else the search under the lock. KYTY_CHECK_CLAMP_SEQLOCK=2
+	// (diagnostic): the locked answer too, compared when the generation did not change (PERF clamp_ahead).
+	uint64_t ClampRangeSizeAt(uint64_t virtual_addr, uint64_t size, uint64_t& generation) {
+		if (virtual_addr == 0 || size == 0 || size > UINT64_MAX - virtual_addr) {
+			return 0;
+		}
+		static const uint32_t mode = [] {
+			const char* env = std::getenv("KYTY_CHECK_CLAMP_SEQLOCK");
+			return env != nullptr && env[0] == '2' ? 2u : 1u;
+		}();
+		auto& st = g_clamp_ahead_stats;
+		{
+			const uint64_t g = m_generation.load(std::memory_order_acquire);
+			if ((g & 1u) == 0) {
+				const auto run = m_committed.CommittedRun(virtual_addr, size);
+				std::atomic_thread_fence(std::memory_order_acquire);
+				const bool stable = m_generation.load(std::memory_order_relaxed) == g;
+				if (run != CommittedPageMap::Unknown && stable) {
+					st.fast.fetch_add(1, std::memory_order_relaxed);
+					if (mode == 2u) {
+						uint64_t   locked_generation = 0;
+						const auto locked            = ClampRangeSizeLockedAt(virtual_addr, size, locked_generation);
+						if (locked_generation == g) {
+							st.checked.fetch_add(1, std::memory_order_relaxed);
+							if (locked != run) {
+								st.different.fetch_add(1, std::memory_order_relaxed);
+								if (st.logged.fetch_add(1, std::memory_order_relaxed) < 20u) {
+									std::fprintf(stderr, "CLAMP_AHEAD different addr=%llx size=%llx fast=%llx locked=%llx\n",
+									             static_cast<unsigned long long>(virtual_addr), static_cast<unsigned long long>(size),
+									             static_cast<unsigned long long>(run), static_cast<unsigned long long>(locked));
+								}
+							}
+						}
+					}
+					generation = g;
+					ClampAheadReport();
+					return run;
+				}
+				(run == CommittedPageMap::Unknown ? st.unknown : st.changed).fetch_add(1, std::memory_order_relaxed);
+			} else {
+				st.in_change.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+		st.locked.fetch_add(1, std::memory_order_relaxed);
+		ClampAheadReport();
+		// A change in progress: wait for it under the lock. In a burst of changes (the game's memory pool) this keeps the
+		// helper's results valid; not waiting (a busy answer) or a narrow generation both lost more than they saved
+		// (MAPA 10.11 ~02:00).
+		return ClampRangeSizeLockedAt(virtual_addr, size, generation);
+	}
+
+	uint64_t ClampRangeSizeLockedAt(uint64_t virtual_addr, uint64_t size, uint64_t& generation) {
+		Common::LockGuard lock(m_mutex);
+		return ClampRangeSizeSearch(virtual_addr, size, generation);
+	}
+
+	// m_mutex held.
+	uint64_t ClampRangeSizeSearch(uint64_t virtual_addr, uint64_t size, uint64_t& generation) {
+		generation = m_generation.load(std::memory_order_relaxed);
+		auto vma   = m_ranges.upper_bound(virtual_addr);
+		if (vma == m_ranges.begin()) return 0;
+		--vma;
+		const auto vma_end = End(vma->second.start, vma->second.size);
+		if (virtual_addr < vma->second.start || virtual_addr >= vma_end || !IsCommittedRangeType(vma->second.type)) return 0;
+		uint64_t clamped_size = std::min(size, vma_end - virtual_addr);
+		uint64_t expected     = virtual_addr + clamped_size;
+		++vma;
+		while (vma != m_ranges.end() && vma->second.start == expected && IsCommittedRangeType(vma->second.type) &&
+		       clamped_size < size) {
+			const auto chunk = std::min(size - clamped_size, vma->second.size);
+			clamped_size += chunk;
+			expected += chunk;
+			++vma;
+		}
+		return clamped_size;
+	}
+
+	[[nodiscard]] uint64_t Generation() const noexcept { return m_generation.load(std::memory_order_acquire); }
+
+	uint64_t CountPageTableEntries(bool gpu) {
+		Common::LockGuard lock(m_mutex);
+		uint64_t used = 0;
+		for (const auto& [start_key, r]: m_ranges) {
+			(void)start_key;
+			if (!IsCommittedRangeType(r.type) || r.size == 0) continue;
+			const bool has_cpu_access = (r.protection & (PROT_CPU_READ | PROT_CPU_WRITE | PROT_CPU_EXEC)) != 0;
+			const bool has_gpu_access = (r.protection & (PROT_GPU_READ | PROT_GPU_WRITE)) != 0;
+			if (gpu ? !has_gpu_access : !has_cpu_access) continue;
+			const auto end         = End(r.start, r.size);
+			const auto first_entry = r.start / PAGE_TABLE_GRANULARITY;
+			const auto last_entry  = (end - 1) / PAGE_TABLE_GRANULARITY;
+			used += last_entry - first_entry + 1;
+		}
+		return used;
+	}
+private:
+	static uint64_t End(uint64_t start, uint64_t size) {
+		return (UINT64_MAX - start < size ? UINT64_MAX : start + size);
+	}
+
+	static bool SameMergeKey(const Range& left, const Range& right) {
+		if (left.disallow_merge || right.disallow_merge || left.type == VirtualRangeType::Direct ||
+		    right.type == VirtualRangeType::Direct) {
+			return false;
+		}
+
+		return left.type == right.type && left.protection == right.protection &&
+		       left.memory_type == right.memory_type &&
+		       std::strncmp(left.name, right.name, KERNEL_MAXIMUM_NAME_LENGTH) == 0;
+	}
+
+	void MergeAroundUnlocked(RangeIt it) {
+		if (it == m_ranges.end()) return;
+		if (it != m_ranges.begin()) {
+			auto previous = std::prev(it);
+			if (End(previous->second.start, previous->second.size) == it->second.start &&
+			    SameMergeKey(previous->second, it->second)) {
+				previous->second.size += it->second.size;
+				m_ranges.erase(it);
+				it = previous;
+			}
+		}
+		for (auto next = std::next(it); next != m_ranges.end();) {
+			if (End(it->second.start, it->second.size) != next->second.start ||
+			    !SameMergeKey(it->second, next->second)) break;
+			it->second.size += next->second.size;
+			next = m_ranges.erase(next);
+		}
+	}
+
+	// The ranges are stored in a std::map keyed by start (never overlapping, never empty) so every
+	// insert/remove/split/merge is O(log N) with zero tail memmove even at ~60,000 ranges during streaming.
+	static Range Piece(const Range& source, uint64_t start, uint64_t end) {
+		Range piece = source;
+		piece.start = start;
+		piece.size  = end - start;
+		if (piece.type == VirtualRangeType::Direct) piece.offset += start - source.start;
+		return piece;
+	}
+
+	RangeIt FirstOverlapIter(uint64_t start, uint64_t size) {
+		auto it = m_ranges.upper_bound(start);
+		if (it != m_ranges.begin() &&
+		    VirtualRangesOverlap(start, size, std::prev(it)->second.start, std::prev(it)->second.size)) --it;
+		if (it == m_ranges.end() || !VirtualRangesOverlap(start, size, it->second.start, it->second.size)) {
+			return m_ranges.end();
+		}
+		return it;
+	}
+
+	RangeIt OverlapEndIter(RangeIt first, uint64_t start, uint64_t size) {
+		auto last = first;
+		while (last != m_ranges.end() && VirtualRangesOverlap(start, size, last->second.start, last->second.size)) {
+			++last;
+		}
+		return last;
+	}
+
+	const Range* ContainingUnlocked(uint64_t addr) const {
+		auto next = m_ranges.upper_bound(addr);
+		if (next == m_ranges.begin()) return nullptr;
+		const auto& current = std::prev(next)->second;
+		return addr < End(current.start, current.size) ? &current : nullptr;
+	}
+
+	void MergeSpanUnlocked(RangeIt first, RangeIt last_exclusive) {
+		if (first == last_exclusive || first == m_ranges.end()) return;
+		auto it = first;
+		while (it != last_exclusive) {
+			auto next = std::next(it);
+			if (next == last_exclusive || next == m_ranges.end()) break;
+			if (End(it->second.start, it->second.size) == next->second.start &&
+			    SameMergeKey(it->second, next->second)) {
+				it->second.size += next->second.size;
+				m_ranges.erase(next);
+			} else {
+				it = next;
+			}
+		}
+	}
+
+	template <typename EditFunc>
+	void EditUnlocked(uint64_t start, uint64_t size, EditFunc edit) {
+		if (size == 0) return;
+		auto first = FirstOverlapIter(start, size);
+		if (first == m_ranges.end()) return;
+		auto       last     = OverlapEndIter(first, start, size);
+		const auto edit_end = End(start, size);
+		std::vector<Range> pieces;
+		for (auto it = first; it != last; ++it) {
+			const Range& r         = it->second;
+			const auto   r_end     = End(r.start, r.size);
+			const auto   mid_start = std::max(start, r.start);
+			const auto   mid_end   = std::min(edit_end, r_end);
+			if (r.start < mid_start) pieces.push_back(Piece(r, r.start, mid_start));
+			Range mid = Piece(r, mid_start, mid_end);
+			edit(&mid);
+			pieces.push_back(mid);
+			if (mid_end < r_end) pieces.push_back(Piece(r, mid_end, r_end));
+		}
+		auto after          = m_ranges.erase(first, last);
+		auto first_inserted = after;
+		for (size_t i = 0; i < pieces.size(); ++i) {
+			auto ins = m_ranges.emplace_hint(after, pieces[i].start, pieces[i]);
+			if (i == 0) first_inserted = ins;
+		}
+		auto merge_begin = first_inserted;
+		if (merge_begin != m_ranges.begin()) --merge_begin;
+		auto merge_end = after;
+		if (merge_end != m_ranges.end()) ++merge_end;
+		MergeSpanUnlocked(merge_begin, merge_end);
+	}
+
+	bool RemoveUnlocked(uint64_t start, uint64_t size, RangeIt* at = nullptr) {
+		if (size == 0) {
+			if (at != nullptr) *at = m_ranges.end();
+			return false;
+		}
+		auto first = FirstOverlapIter(start, size);
+		if (first == m_ranges.end()) {
+			if (at != nullptr) *at = m_ranges.end();
+			return false;
+		}
+		auto                 last    = OverlapEndIter(first, start, size);
+		const auto           rem_end = End(start, size);
+		std::array<Range, 2> pieces {};
+		size_t               count = 0;
+		const Range          head  = first->second;
+		if (head.start < start) pieces[count++] = Piece(head, head.start, start);
+		const Range tail     = std::prev(last)->second;
+		const auto  tail_end = End(tail.start, tail.size);
+		if (rem_end < tail_end) pieces[count++] = Piece(tail, rem_end, tail_end);
+		auto after          = m_ranges.erase(first, last);
+		auto first_inserted = after;
+		for (size_t i = 0; i < count; ++i) {
+			auto ins = m_ranges.emplace_hint(after, pieces[i].start, pieces[i]);
+			if (i == 0) first_inserted = ins;
+		}
+		if (at != nullptr) *at = first_inserted;
+		return true;
+	}
+
+	static bool QuerySpanFrom(const RangeMap& ranges, RangeCIt from,
+	                          uint64_t start, uint64_t size, std::vector<Range>* out) {
+		out->clear();
+		const auto end     = start + size;
+		auto       current = start;
+		for (auto it = from; it != ranges.end(); ++it) {
+			const auto& range     = it->second;
+			const auto  range_end = End(range.start, range.size);
+			if (range_end <= current) continue;
+			if (range.start > current) break;
+			Range part = range;
+			part.start = current;
+			part.size  = std::min(end, range_end) - current;
+			if (part.type == VirtualRangeType::Direct) part.offset += current - range.start;
+			out->push_back(part);
+			current += part.size;
+			if (current == end) return true;
+		}
+		out->clear();
+		return false;
+	}
+
+	Range* FindOverlap(uint64_t start, uint64_t size) {
+		auto position = m_ranges.lower_bound(start);
+		if (position != m_ranges.end() &&
+		    VirtualRangesOverlap(start, size, position->second.start, position->second.size)) {
+			return &position->second;
+		}
+		if (position != m_ranges.begin()) {
+			auto previous = std::prev(position);
+			if (VirtualRangesOverlap(start, size, previous->second.start, previous->second.size)) {
+				return &previous->second;
+			}
+		}
+		return nullptr;
+	}
+
+	// Caller holds m_mutex and changes m_ranges (and the page map) until the scope ends: cached committed runs no longer
+	// apply. Project 15 (the resolve helper without the lock): the generation is odd while a
+	// change is in progress and even otherwise, so ClampRangeSizeAt's lock-free path can tell a stable map.
+	class ChangeScope {
+	public:
+		explicit ChangeScope(VirtualRanges& ranges): m_ranges(ranges) {
+			m_ranges.m_generation.fetch_add(1, std::memory_order_relaxed);
+			std::atomic_thread_fence(std::memory_order_release);
+		}
+		~ChangeScope() { m_ranges.m_generation.fetch_add(1, std::memory_order_release); }
+		ChangeScope(const ChangeScope&)            = delete;
+		ChangeScope& operator=(const ChangeScope&) = delete;
+
+	private:
+		VirtualRanges& m_ranges;
+	};
+
+
+	// Each instance counts from its own base, so no thread's cache matches another instance.
+	static uint64_t NextGenerationBase() {
+		static std::atomic<uint64_t> next {0};
+		return (next.fetch_add(1, std::memory_order_relaxed) + 1) << 40u;
+	}
+
+	RangeMap              m_ranges;
+	Common::Mutex         m_mutex;
+	std::atomic<uint64_t> m_generation {NextGenerationBase()};
+	CommittedPageMap      m_committed;
+};
+
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+static uint32_t g_test_physical_memory_unmaps_before_failure = UINT32_MAX;
+static bool     g_test_fail_next_fixed_reserve_range_add     = false;
+#endif
+
+class PhysicalMemory {
+public:
+	enum class AllocationKind { Direct, Pooled, Automatic };
+	using PhysicalRanges = std::vector<std::pair<uint64_t, uint64_t>>;
+
+	struct AllocatedBlock {
+		uint64_t            start_addr;
+		uint64_t            size;
+		uint64_t            map_vaddr;
+		uint64_t            map_size;
+		uint64_t            host_vaddr;
+		uint64_t            host_size;
+		int                 prot;
+		VirtualMemory::Mode mode;
+		GpuAccessMode       gpu_mode;
+		int                 memory_type;
+		AllocationKind      kind;
+		char                name[KERNEL_MAXIMUM_NAME_LENGTH];
+	};
+
+	PhysicalMemory() {
+		EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+		m_free.emplace(0, Size());
+	}
+	virtual ~PhysicalMemory() = default;
+
+	KYTY_CLASS_NO_COPY(PhysicalMemory);
+
+	static constexpr uint64_t TotalSize() { return static_cast<uint64_t>(13824) * 1024 * 1024; }
+	static uint64_t           Size() {
+		EXIT_IF(g_flexible_memory_size >= TotalSize());
+		return TotalSize() - g_flexible_memory_size;
+	}
+
+	bool Alloc(uint64_t search_start, uint64_t search_end, size_t len, size_t alignment,
+	           uint64_t* phys_addr_out, int memory_type,
+	           AllocationKind kind = AllocationKind::Direct);
+	bool ReserveAutomatic(uint64_t size, PhysicalRanges* ranges);
+	void RestoreAutomatic(const PhysicalRanges& ranges);
+	bool Available(uint64_t search_start, uint64_t search_end, size_t alignment,
+	               uint64_t* phys_addr_out, uint64_t* size_out);
+	bool Release(uint64_t start, size_t len, uint64_t* vaddr, uint64_t* size,
+	             GpuAccessMode* gpu_mode);
+	bool Map(uint64_t vaddr, uint64_t phys_addr, size_t len, int prot, VirtualMemory::Mode mode,
+	         GpuAccessMode gpu_mode, const char* name, int memory_type);
+	bool Unmap(uint64_t vaddr, uint64_t size, GpuAccessMode* gpu_mode,
+	           uint64_t* host_vaddr_to_release = nullptr);
+	bool Find(uint64_t vaddr, uint64_t* base_addr, size_t* len, int* prot,
+	          VirtualMemory::Mode* mode, GpuAccessMode* gpu_mode);
+	bool Find(uint64_t phys_addr, bool next, PhysicalMemory::AllocatedBlock* out);
+	bool CanMapDirect(uint64_t phys_addr, size_t len);
+	bool ReleasePoolExpansion(uint64_t phys_addr, size_t len);
+	bool GetAllocatedSpan(uint64_t phys_addr, size_t len, std::vector<AllocatedBlock>* blocks);
+	std::vector<AllocatedBlock> FindMappings(uint64_t phys_addr, size_t len);
+	// Physical offset of a mapped virtual address (diagnostics: alias lookup).
+	bool VirtualToPhysical(uint64_t vaddr, uint64_t* phys_addr);
+	void ProtectMapping(uint64_t vaddr, uint64_t size, int prot, VirtualMemory::Mode mode,
+	                    GpuAccessMode gpu_mode);
+	void SetVirtualRangeName(uint64_t vaddr, uint64_t len, const char* name);
+
+	[[nodiscard]] Common::Mutex&                            GetMutex() { return m_mutex; }
+	[[nodiscard]] const std::map<uint64_t, AllocatedBlock>& GetPhysicalBlocks() const {
+		return m_physical;
+	}
+	[[nodiscard]] const std::map<uint64_t, AllocatedBlock>& GetMappings() const {
+		return m_mappings;
+	}
+
+private:
+	struct HostRangeKey {
+		uint64_t host_vaddr;
+		uint64_t host_size;
+		bool     operator==(const HostRangeKey& other) const = default;
+	};
+
+	struct HostRangeKeyHash {
+		size_t operator()(const HostRangeKey& key) const noexcept {
+			return std::hash<uint64_t> {}(key.host_vaddr) ^
+			       (std::hash<uint64_t> {}(key.host_size) * 0x9e3779b97f4a7c15ULL);
+		}
+	};
+
+	void IncHostRef(uint64_t host_vaddr, uint64_t host_size) {
+		if (host_vaddr != 0 && host_size != 0) {
+			++m_host_refcounts[HostRangeKey {host_vaddr, host_size}];
+		}
+	}
+
+	bool DecHostRef(uint64_t host_vaddr, uint64_t host_size) {
+		if (host_vaddr == 0 || host_size == 0) {
+			return false;
+		}
+		auto it = m_host_refcounts.find(HostRangeKey {host_vaddr, host_size});
+		if (it == m_host_refcounts.end()) {
+			return true;
+		}
+		if (--it->second == 0) {
+			m_host_refcounts.erase(it);
+			return true;
+		}
+		return false;
+	}
+
+	static void RemoveFreeRange(std::map<uint64_t, uint64_t>& ranges, uint64_t start,
+	                            uint64_t size);
+	static void AddFreeRange(std::map<uint64_t, uint64_t>& ranges, uint64_t start, uint64_t size);
+	void        ReclaimAutomatic(uint64_t start, uint64_t size);
+
+	std::map<uint64_t, AllocatedBlock>                          m_physical;
+	std::map<uint64_t, uint64_t>                                m_free;
+	std::map<uint64_t, uint64_t>                                m_automatic_free;
+	std::map<uint64_t, AllocatedBlock>                          m_mappings;
+	std::unordered_map<HostRangeKey, uint32_t, HostRangeKeyHash> m_host_refcounts;
+	Common::Mutex                                               m_mutex;
+};
+
+class FlexibleMemory {
+public:
+	struct AllocatedBlock {
+		uint64_t            map_vaddr;
+		uint64_t            map_size;
+		uint64_t            backing_offset;
+		uint64_t            host_vaddr;
+		uint64_t            host_size;
+		int                 prot;
+		VirtualMemory::Mode mode;
+		GpuAccessMode       gpu_mode;
+		char                name[KERNEL_MAXIMUM_NAME_LENGTH];
+	};
+
+	FlexibleMemory() {
+		EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+		m_free.emplace(PhysicalMemory::Size(), Size());
+	}
+	virtual ~FlexibleMemory() = default;
+
+	KYTY_CLASS_NO_COPY(FlexibleMemory);
+
+	static uint64_t Size() { return g_flexible_memory_size; }
+	uint64_t        Available();
+
+	bool Map(uint64_t vaddr, size_t len, int prot, VirtualMemory::Mode mode, GpuAccessMode gpu_mode,
+	         const char* name);
+	bool Unmap(uint64_t vaddr, uint64_t size, GpuAccessMode* gpu_mode,
+	           uint64_t* host_vaddr_to_release = nullptr);
+	bool Find(uint64_t vaddr, uint64_t* base_addr, size_t* len, int* prot,
+	          VirtualMemory::Mode* mode, GpuAccessMode* gpu_mode);
+	bool Snapshot(uint64_t vaddr, uint64_t size, std::vector<AllocatedBlock>* blocks);
+	bool Restore(const std::vector<AllocatedBlock>& blocks);
+	void Protect(uint64_t vaddr, uint64_t size, int prot, VirtualMemory::Mode mode,
+	             GpuAccessMode gpu_mode);
+	void SetVirtualRangeName(uint64_t vaddr, uint64_t len, const char* name);
+
+	[[nodiscard]] Common::Mutex&                     GetMutex() { return m_mutex; }
+	[[nodiscard]] const std::vector<AllocatedBlock>& GetBlocks() const { return m_allocated; }
+
+private:
+	void ConsumeFreeRange(std::map<uint64_t, uint64_t>::iterator range, uint64_t start,
+	                      uint64_t size);
+	void AddFreeRange(uint64_t start, uint64_t size);
+
+	std::vector<AllocatedBlock>  m_allocated;
+	std::map<uint64_t, uint64_t> m_free;
+	uint64_t                     m_allocated_total = 0;
+	Common::Mutex                m_mutex;
+};
+
+class PooledMemory {
+public:
+	struct Mapping {
+		uint64_t      vaddr;
+		uint64_t      size;
+		uint64_t      phys_addr;
+		GpuAccessMode gpu_mode;
+	};
+
+	void                   Expand(uint64_t phys_addr, uint64_t size);
+	bool                   ReleaseExpansion(uint64_t phys_addr, uint64_t size);
+	bool                   Allocate(uint64_t vaddr, uint64_t size, GpuAccessMode gpu_mode,
+	                                std::vector<Mapping>* mappings);
+	bool                   Query(uint64_t vaddr, uint64_t size, std::vector<Mapping>* mappings);
+	bool                   Release(uint64_t vaddr, uint64_t size, GpuAccessMode* gpu_mode);
+	[[nodiscard]] uint64_t Available();
+	[[nodiscard]] std::vector<Mapping> GetMappings();
+
+private:
+	struct PhysicalRange {
+		uint64_t start;
+		uint64_t size;
+	};
+
+	void AddFreeUnlocked(uint64_t start, uint64_t size);
+	bool QueryUnlocked(uint64_t vaddr, uint64_t size, std::vector<Mapping>* mappings) const;
+
+	std::vector<PhysicalRange> m_free;
+	std::vector<PhysicalRange> m_expansions;
+	std::vector<Mapping>       m_mappings;
+	Common::Mutex              m_mutex;
+};
+
+static std::unique_ptr<PhysicalMemory>    g_physical_memory;
+static std::unique_ptr<FlexibleMemory>    g_flexible_memory;
+static std::unique_ptr<PooledMemory>      g_pooled_memory;
+static std::unique_ptr<VirtualRanges>     g_virtual_ranges;
+static std::unique_ptr<GuestAddressSpace> g_guest_address_space;
+static callback_func_t                    g_alloc_callback        = nullptr;
+static callback_func_t                    g_free_callback         = nullptr;
+static std::atomic<uint64_t>              g_memory_pool_committed = 0;
+static void                               MemoryPoolSubtractCommitted(uint64_t len);
+// Keep host mappings, physical blocks, placeholders, and virtual ranges in step.
+static std::recursive_mutex g_memory_operation_mutex;
+
+// The base address the PS5 kernel hands out for hint-less user mappings. Guest code can
+// assume mappings it did not place explicitly are at or above this (Sony's libc rejects a
+// heap below it), so hint-less searches must not fall back to the low system-managed range.
+static constexpr uint64_t GUEST_DEFAULT_MAP_BASE = 0x200000000ull;
+
+static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t alignment) {
+	EXIT_IF(g_guest_address_space == nullptr || g_virtual_ranges == nullptr);
+
+	auto find_in = [&](uint64_t begin, uint64_t end) {
+		auto current = begin;
+		while (current < end && size <= end - current) {
+			const auto candidate =
+			    g_guest_address_space->FindFreeAligned(current, end, size, alignment);
+			if (candidate == 0) {
+				return uint64_t {0};
+			}
+			VirtualRanges::Range overlap {};
+			if (!g_virtual_ranges->QueryOverlap(candidate, size, &overlap)) {
+				return candidate;
+			}
+			const auto overlap_end = overlap.start + overlap.size;
+			if (overlap_end <= current) {
+				return uint64_t {0};
+			}
+			current = overlap_end;
+		}
+		return uint64_t {0};
+	};
+
+	if (search_addr != 0) {
+		return find_in(search_addr, HOST_USER_MAX + 1u);
+	}
+	auto addr = find_in(GUEST_DEFAULT_MAP_BASE, HOST_SYSTEM_MANAGED_MAX + 1u);
+	if (addr == 0) {
+		addr = find_in(HOST_USER_MIN, HOST_USER_MAX + 1u);
+	}
+	return addr;
+}
+
+bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
+	return g_guest_address_space != nullptr &&
+	       g_guest_address_space->TryWriteBacking(vaddr, data, size);
+}
+
+// Diagnostics: every guest virtual range mapping the same direct memory as [vaddr, vaddr + size).
+std::vector<std::pair<uint64_t, uint64_t>> FindDirectMemoryAliases(uint64_t vaddr, uint64_t size) {
+	std::vector<std::pair<uint64_t, uint64_t>> out;
+	uint64_t                                   phys = 0;
+	if (g_physical_memory == nullptr || !g_physical_memory->VirtualToPhysical(vaddr, &phys)) return out;
+	for (const auto& m: g_physical_memory->FindMappings(phys, size)) out.emplace_back(m.map_vaddr, m.map_size);
+	return out;
+}
+
+bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
+	return g_guest_address_space != nullptr &&
+	       g_guest_address_space->TryReadBacking(vaddr, data, size);
+}
+
+int CompareBacking(uint64_t vaddr, const void* expected, uint64_t size) {
+	if (g_guest_address_space == nullptr) return 2;
+	const GuestAddressSpace::BackingCompareSpan span {vaddr, static_cast<const uint8_t*>(expected), size};
+	size_t                                      bad     = 0;
+	const auto                                  outcome = g_guest_address_space->CompareBackingBatch(&span, 1, &bad);
+	return outcome == GuestAddressSpace::BackingCompareResult::Equal       ? 0
+	       : outcome == GuestAddressSpace::BackingCompareResult::Different ? 1
+	                                                                       : 2;
+}
+
+// The BDA fallback: the host view of the whole direct-memory backing and the offset of a guest range in it.
+uint64_t GuestBackingBase() {
+	return g_guest_address_space != nullptr ? g_guest_address_space->GetBackingBase() : 0;
+}
+
+uint64_t GuestBackingSize() {
+	return g_guest_address_space != nullptr ? g_guest_address_space->GetBackingSize() : 0;
+}
+
+bool GuestBackingOffset(uint64_t vaddr, uint64_t size, uint64_t* offset) {
+	return g_guest_address_space != nullptr && g_guest_address_space->BackingOffset(vaddr, size, offset);
+}
+
+// Pages proven "not GPU-modified" earlier in the running MaterializeResources call (see
+// SrtReadSession). Per GPU thread; empty slots hold ~0.
+//
+// Why a page stays clean for the whole call: a tracker page turns GPU-modified only in SynchronizeBuffer(is_written)
+// (buffer binding; the late store report's BufferCache::MarkBdaWritten went in D6 step K6). It runs on the GPU thread, never
+// inside the call (its only callbacks are these reads, ReadMemory, which only clears the bit, and the
+// strict reader). Other threads (guest faults, InvalidateMemory) only clear the bit or set the CPU-dirty
+// one. A pending eager readback would change what WaitPendingReadbacks does for a clean page, but only
+// the GPU thread queues them, and not inside the call.
+struct OrdinaryReadPageCache {
+	static constexpr size_t kSlots = 8;
+	uint32_t                depth  = 0;
+	bool                    active = false;
+	uint64_t                pages[kSlots] = {~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull};
+};
+
+static thread_local OrdinaryReadPageCache t_ordinary_read_pages;
+static_assert(Graphics::TRACKER_PAGE_SIZE == 4096u, "OrdinaryReadBufferBacking caches per 4 KiB tracker page");
+
+static bool SrtPageCacheVerify() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_FIX_SRT_TAPE_VERIFY");
+		return value != nullptr && value[0] == '1' && value[1] == '\0';
+	}();
+	return on;
+}
+
+// Brackets one MaterializeResources call: the page cache lives inside it. Within one call on
+// the GPU thread a page found clean stays clean: only the GPU thread marks pages GPU-modified or queues eager readbacks,
+// and it does neither inside the call. KYTY_FIX_SRT_TAPE_VERIFY=1 re-checks every hit.
+static void SrtReadSession(bool begin) {
+	auto& cache = t_ordinary_read_pages;
+	if (!begin) {
+		if (cache.depth != 0u && --cache.depth == 0u) cache.active = false;
+		return;
+	}
+	++cache.depth;
+	std::fill(std::begin(cache.pages), std::end(cache.pages), ~0ull);
+	cache.active = g_gpu_resources != nullptr && Graphics::GuestGpu::IsGpuThread();
+}
+
+// TryReadBufferBacking reached from OrdinaryReadBufferBacking (counted there).
+static thread_local bool t_srt_classes_nested = false;
+
+// The walker's ordinary-read hook: pages the GPU never modified are read by the walker's direct
+// copy (no fault, nothing to synchronize; returns false); the byte-precise path of
+// TryReadBufferBacking cost ~6% of the GPU thread when taken for every walker read. Inside a
+// MaterializeResources call a page that was found clean once is not examined again (its prologue -
+// address validation, thread check, pending-readback scan, tracker lookup - was most of the cost).
+static bool OrdinaryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
+	auto&          cache    = t_ordinary_read_pages;
+	const uint64_t page     = vaddr >> 12u;
+	const bool     one_page = size != 0u && ((vaddr + size - 1u) >> 12u) == page;
+	const bool     classes  = Graphics::ShaderRecompiler::IR::SrtClassTrace() && Graphics::GuestGpu::IsGpuThread();
+	if (classes) SrtClassesNoteRead(vaddr, size); // KYTY_TRACE_SRT_CLASSES
+	if (cache.active && one_page && cache.pages[page % OrdinaryReadPageCache::kSlots] == page) {
+		if (SrtPageCacheVerify()) {
+			// KYTY_FIX_SRT_TAPE_VERIFY=1: every hit is re-checked against the tracker.
+			static std::atomic_uint hits {0};
+			static std::atomic_uint stale {0};
+			const auto              count = hits.fetch_add(1) + 1u;
+			if (g_gpu_resources != nullptr && GetGpuResources().GetBufferCache().IsRegionGpuModified(vaddr, size) &&
+			    stale.fetch_add(1) < 16u) {
+				std::fprintf(stderr, "SRT_READ_PAGE_CACHE_STALE addr=0x%llx size=%llu\n",
+				             static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(size));
+			}
+			if ((count & 0xfffffu) == 0u) {
+				std::fprintf(stderr, "SRT_READ_PAGE_CACHE hits=%u stale=%u\n", count, stale.load());
+			}
+		}
+		return false;
+	}
+	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size) && Graphics::GuestGpu::IsGpuThread()) {
+		auto&          buffers    = GetGpuResources().GetBufferCache();
+		const uint64_t wait_start = classes ? SrtClassesNowNs() : 0;
+		const bool     overlay    = buffers.WaitPendingReadbacks(vaddr, size);
+		if (classes) {
+			SrtClassesWait("ordinary", Graphics::ShaderRecompiler::IR::t_srt_read_class, vaddr, SrtClassesNowNs() - wait_start);
+		}
+		if (!buffers.IsRegionGpuModified(vaddr, size)) {
+			// Command-processor writes still pending over these bytes (a direct range): the
+			// read takes them over guest memory, and the page is not remembered as plain for the rest of the call.
+			if (overlay) {
+				ReadGuestPlain(data, vaddr, size);
+				buffers.ApplyDirectCpWrites(vaddr, data, size);
+				return true;
+			}
+			// The tracker answers per 4 KiB page, so the whole page is clean; any read inside a valid page
+			// passes the same address validation.
+			if (cache.active && one_page && IsGpuAddressRange(page << 12u, 4096u)) {
+				cache.pages[page % OrdinaryReadPageCache::kSlots] = page;
+			}
+			return false;
+		}
+	}
+	t_srt_classes_nested = classes;
+	const bool ok        = TryReadBufferBacking(vaddr, data, size);
+	t_srt_classes_nested = false;
+	return ok;
+}
+
+bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
+	bool overlay = false; // pending command-processor writes (BufferCache::WaitDirectGpuWrites)
+	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
+		if (!Graphics::GuestGpu::IsGpuThread()) {
+			return false;
+		}
+		auto& buffers = GetGpuResources().GetBufferCache();
+		// KYTY_TRACE_SRT_CLASSES: reads, and the waits below, by class and region.
+		namespace Ir         = Graphics::ShaderRecompiler::IR;
+		const bool classes   = Ir::SrtClassTrace();
+		if (classes && !t_srt_classes_nested) SrtClassesNoteRead(vaddr, size);
+		uint64_t wait_start  = classes ? SrtClassesNowNs() : 0;
+		// Bytes of a pending eager readback are no longer GPU-dirty, but guest memory still holds the
+		// older contents until the copy publishes; scalar/SRT reads must not see those.
+		overlay = buffers.WaitPendingReadbacks(vaddr, size);
+		if (classes) {
+			const uint64_t now = SrtClassesNowNs();
+			SrtClassesWait("strict", Ir::t_srt_read_class, vaddr, now - wait_start);
+			wait_start = now;
+		}
+		// The page bit covers every GPU-dirty byte (memoryTracker invariant): test it before the range map.
+		const bool gpu_modified = buffers.IsRegionGpuModified(vaddr, size);
+		const bool gpu_dirty    = gpu_modified && buffers.HasGpuDirtyBytes(vaddr, size);
+		// KYTY_DIAG_CEILING_SRT_NO_WAIT (measurement only, APPROXIMATION; live A/B): stale bytes, no download.
+		static const uint32_t srt_no_wait_fixed = [] {
+			const char* v = std::getenv("KYTY_DIAG_CEILING_SRT_NO_WAIT");
+			return v != nullptr && v[0] == '1' ? 1u : 0u;
+		}();
+		const bool srt_no_wait =
+		    gpu_dirty && Common::LiveAb::Gate(Common::LiveAb::Switch::DiagCeilingSrtNoWait, srt_no_wait_fixed) != 0u;
+		if (srt_no_wait) {
+			static std::atomic<uint64_t> skipped {0};
+			const uint64_t n = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+			if ((n & (n - 1)) == 0) std::fprintf(stderr, "DIAG_CEILING_SRT_NO_WAIT skipped=%llu\n", static_cast<unsigned long long>(n));
+		}
+		if (gpu_dirty && !srt_no_wait) {
+			KYTY_PROFILER_BLOCK("SrtWalker::Read");
+			Graphics::PerfReasonScope reason(Graphics::PerfReason::SrtWalker);
+			buffers.ReadMemory(vaddr, size);
+			if (classes) SrtClassesWait("download", Ir::t_srt_read_class, vaddr, SrtClassesNowNs() - wait_start);
+		}
+	}
+	const bool ok = TryReadBacking(vaddr, data, size);
+	// Command-processor writes still pending over these bytes go over what guest memory holds (a synchronization above
+	// that waited for every write leaves none).
+	if (ok && overlay) GetGpuResources().GetBufferCache().ApplyDirectCpWrites(vaddr, data, size);
+	return ok;
+}
+
+// The ahead reader's source (MaterializeResourcesAhead): the bytes the backing store
+// holds, read without faulting, without waiting for the GPU and without changing any cache state. Ranges the
+// GPU wrote (or an eager readback is still copying) hold older bytes in the backing, so they are refused.
+//
+// GPU thread: byte-precise (BufferCache::HasGpuDirtyBytes, behind the page bit like TryReadBufferBacking).
+// Other threads (the resolve thread): the eager readback list is a GPU-thread-only structure, so
+// everything is refused while eager readbacks are enabled. Otherwise the tracker's page bit (region-locked,
+// safe from any thread) is asked first; only a page the GPU modified takes the byte-precise answer of
+// BufferCache::HasGpuDirtyBytesShared (the dirty-byte set under its shared lock
+// it has no lock and answers "dirty", the old page-level refusal). The check can race with the GPU thread
+// recording a write after it; ReadsUnchanged on the GPU thread (re-reading the log through its own readers)
+// is what a result must pass before it is used.
+static Graphics::ShaderRecompiler::IR::AheadReadStatus AheadReadBacking(uint64_t vaddr, void* data, uint64_t size) {
+	using Graphics::ShaderRecompiler::IR::AheadReadStatus;
+	if (g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size)) {
+		auto& buffers = GetGpuResources().GetBufferCache();
+		if (Graphics::GuestGpu::IsGpuThread()) {
+			if (buffers.HasPendingReadback(vaddr, size) ||
+			    (buffers.IsRegionGpuModified(vaddr, size) && buffers.HasGpuDirtyBytes(vaddr, size))) {
+				return AheadReadStatus::GpuDirty;
+			}
+		} else if (buffers.IsRegionGpuModified(vaddr, size) && buffers.HasGpuDirtyBytesShared(vaddr, size)) {
+			// A pending eager readback is not visible here (GPU-thread state); if it publishes newer bytes
+			// after this read, ReadsUnchanged on the GPU thread (which waits for it) sees the change.
+			return AheadReadStatus::GpuDirty;
+		}
+	}
+	return TryReadBacking(vaddr, data, size) ? AheadReadStatus::Ok : AheadReadStatus::Backing;
+}
+
+
+
+
+// The verifier behind ReadsUnchangedFast (ResourceMaterialization.h), GPU thread, inside
+// the read session ReadsUnchangedFast opens. It walks the logged reads from `begin` and compares whole runs with
+// guest memory in place when it can prove that a real read of the run would have no GPU state to honour.
+//
+// Why that is the same as re-reading through the readers:
+//  * A page is proven with exactly the questions the ordinary hook asks before it takes the direct-copy path: valid
+//    GPU address, no pending eager readback (WaitPendingReadbacks), page not GPU-modified (the tracker's page bit covers every
+//    GPU-dirty byte). A page proven once stays clean for the whole session (see OrdinaryReadPageCache), so the
+//    answer is shared with the ordinary hook's cache and asked once per page instead of once per read.
+//  * On such pages the readers have no side effect (no download, no wait), and the bytes they return are known:
+//    an ordinary read copies from the guest address itself, a strict read (TryReadBufferBacking) from the backing
+//    store. The run is compared with those very bytes (the guest address, resp. the backing store under the
+//    address-space lock), without the copy. A strict range that is not one plain mapping is left to the readers.
+//  * Consecutive log entries that are adjacent in memory (and so in the log's byte store) are one run: each of
+//    them reads as logged iff the run does, because the bytes are compared position by position and every entry's
+//    pages are among the run's pages.
+//  * Entries are verified in log order; an entry the verifier cannot prove goes to the readers (which may download
+//    GPU-dirty bytes and clear page bits, never set them), so nothing proven earlier can become stale.
+static Graphics::ShaderRecompiler::IR::FastVerifyResult FastVerifyLoggedReads(
+    const Graphics::ShaderRecompiler::IR::ReadLog& log, size_t begin, size_t& stop,
+    Graphics::ShaderRecompiler::IR::FastAdoptStats& stats) {
+	namespace Ir = Graphics::ShaderRecompiler::IR;
+	using Result = Ir::FastVerifyResult;
+	const size_t count = log.entries.size();
+	auto&        cache = t_ordinary_read_pages;
+	stop               = begin;
+	// KYTY_TRACE_SRT_CLASSES, read once per call (an out-of-line call per run and page was ~0.4% of the GPU thread).
+	const bool srt_classes = Ir::SrtClassTrace();
+	if (begin >= count) {
+		stop = count;
+		return Result::Unchanged;
+	}
+	// KYTY_DIAG_ADOPT_ASSUME_UNCHANGED=1 (measurement only, APPROXIMATION, 11.11 ceiling of the per-draw checks): the
+	// logged reads are taken as unchanged without a compare (a helper result over changed memory is used as it is).
+	static const uint32_t assume_fixed = [] {
+		const char* value = std::getenv("KYTY_DIAG_ADOPT_ASSUME_UNCHANGED");
+		return value != nullptr && value[0] == '1' ? 1u : 0u;
+	}();
+	if (Common::LiveAb::Gate(Common::LiveAb::Switch::DiagAdoptAssume, assume_fixed) != 0u) {
+		stats.entries_fast += count - begin;
+		stop = count;
+		return Result::Unchanged;
+	}
+	// Off the GPU thread nothing can be proven here. Without an active session page cache a
+	// per-call cache is used: every page is still asked the
+	// ordinary hook's questions (pending readback waited for, GPU-modified) once, and no eager readback is issued
+	// during this call.
+	if (g_gpu_resources == nullptr || g_guest_address_space == nullptr || !Graphics::GuestGpu::IsGpuThread()) {
+		return Result::NeedsReader;
+	}
+	uint64_t  local_pages[OrdinaryReadPageCache::kSlots] = {~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull};
+	uint64_t* pages = cache.active ? cache.pages : local_pages;
+	auto&          buffers    = GetGpuResources().GetBufferCache();
+	const uint64_t byte_count = log.bytes.size();
+	constexpr size_t kMaxPending = 32;
+	GuestAddressSpace::BackingCompareSpan spans[kMaxPending];
+	size_t                                span_entry[kMaxPending]; // log index of a span's first entry
+	size_t                                span_entries[kMaxPending]; // log entries a span covers
+	size_t                                pending = 0;
+
+	// Compares the strict runs queued so far with the backing store. Equal: all are as logged.
+	const auto flush = [&]() -> Result {
+		if (pending == 0) {
+			return Result::Unchanged;
+		}
+		size_t     bad     = 0;
+		const auto outcome = g_guest_address_space->CompareBackingBatch(spans, pending, &bad);
+		size_t     proven  = pending;
+		if (outcome != GuestAddressSpace::BackingCompareResult::Equal) {
+			proven = bad; // the spans before the bad one are proven
+		}
+		for (size_t i = 0; i < proven; ++i) {
+			stats.entries_fast += span_entries[i];
+			++stats.runs;
+		}
+		pending = 0;
+		if (outcome == GuestAddressSpace::BackingCompareResult::Equal) {
+			return Result::Unchanged;
+		}
+		stop = span_entry[bad];
+		return outcome == GuestAddressSpace::BackingCompareResult::Different ? Result::Changed : Result::NeedsReader;
+	};
+
+	// An entry the verifier may handle: a read that succeeded as the readers would do it (a strict read is a whole
+	// number of DWORDs, no read is larger than the readers' buffer) with its bytes in the log.
+	const auto plain = [&](const Ir::ReadLog::Entry& e) {
+		return e.ok && e.size != 0 && e.size <= Ir::ReadLog::MaxCallBytes &&
+		       (e.kind == Ir::ReadLog::Kind::Ordinary || e.size % sizeof(uint32_t) == 0u) && e.first <= byte_count &&
+		       e.size <= byte_count - e.first;
+	};
+
+
+		// v38b port: 64-slot cross-draw clean-page backing cache (KYTY_FAST_VERIFY_CACHE=0 disables).
+	static const bool use_fv_cache = [] {
+		const char* v = std::getenv("KYTY_FAST_VERIFY_CACHE");
+		return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+	}();
+	struct FvCleanPageSlot {
+		uint64_t       page       = ~uint64_t {0};
+		const uint8_t* backing    = nullptr;
+		uint64_t       ranges_gen = ~uint64_t {0};
+		uint64_t       clean_gen  = 0;
+	};
+	constexpr size_t             kFvCacheSlots       = 1024;
+	thread_local FvCleanPageSlot t_fv_cache[kFvCacheSlots] {};
+	thread_local uint64_t        t_fv_gen            = 1;
+	thread_local uint64_t        t_fv_last_ranges    = ~uint64_t {0};
+	thread_local uint64_t        t_fv_last_gpu_clock = ~uint64_t {0};
+	const uint64_t cur_ranges_gen = RangesGeneration();
+	const uint64_t cur_gpu_clock  = Graphics::g_gpu_dirty_clock.load(std::memory_order_acquire);
+	const bool     direct_empty   = buffers.DirectRangeQuiet(0, 0);
+	const uint64_t backing_base   = g_guest_address_space->GetBackingBase();
+	if (!direct_empty || cur_ranges_gen != t_fv_last_ranges || cur_gpu_clock != t_fv_last_gpu_clock) {
+		++t_fv_gen;
+		if (t_fv_gen == 0) {
+			for (auto& s: t_fv_cache) s.clean_gen = 0;
+			t_fv_gen = 1;
+		}
+		t_fv_last_ranges    = cur_ranges_gen;
+		t_fv_last_gpu_clock = cur_gpu_clock;
+	}
+	const uint64_t active_fv_gen = t_fv_gen;
+
+	uint64_t last_page = ~0ull; // the page the previous run ended in (proven clean)
+	size_t   index     = begin;
+	while (index < count) {
+		const auto& head = log.entries[index];
+		if (!plain(head)) {
+			const auto flushed = flush();
+			if (flushed != Result::Unchanged) {
+				return flushed;
+			}
+			stop = index;
+			return Result::NeedsReader;
+		}
+		// The run: the following entries of the same kind that continue it in memory and in the byte store.
+		uint64_t run_size = head.size;
+		size_t   next     = index + 1;
+		while (next < count) {
+			const auto& entry = log.entries[next];
+			if (entry.kind != head.kind || !plain(entry) || entry.address != head.address + run_size ||
+			    entry.first != head.first + run_size) {
+				break;
+			}
+			run_size += entry.size;
+			++next;
+		}
+		// KYTY_TRACE_SRT_CLASSES: the run's class, for the page waits below.
+		uint8_t run_class = 0;
+		if (srt_classes) {
+			for (size_t i = index; i < next; ++i) run_class |= log.entries[i].cls;
+		}
+				// O(1) single-page direct-backing fast path (avoids GuestAddressSpace lock & CompareBackingBatch).
+		if (use_fv_cache && !srt_classes && backing_base != 0) {
+			const uint64_t first_page = head.address & ~uint64_t {0xfff};
+			const uint64_t end_page   = (head.address + run_size - 1u) & ~uint64_t {0xfff};
+			if (first_page == end_page) {
+				auto& fv_slot = t_fv_cache[((first_page >> 12u) ^ (first_page >> 22u)) & (kFvCacheSlots - 1u)];
+				const uint8_t* ptr = nullptr;
+				bool page_proven_clean = false;
+				if (fv_slot.clean_gen == active_fv_gen && fv_slot.page == first_page) {
+					ptr               = fv_slot.backing;
+					page_proven_clean = true;
+				} else if (IsGpuAddressRange(first_page, 4096u) &&
+				           !buffers.IsRegionGpuModified(first_page, 4096u) &&
+				           !buffers.HasPendingReadback(first_page, 4096u) &&
+				           (direct_empty || buffers.DirectRangeQuiet(first_page, 4096u)) &&
+				           !GuestImageReadArmed(first_page, 4096u)) {
+					if (fv_slot.page == first_page && fv_slot.ranges_gen == cur_ranges_gen &&
+					    fv_slot.backing != nullptr) {
+						ptr               = fv_slot.backing;
+						fv_slot.clean_gen = active_fv_gen;
+						page_proven_clean = true;
+					} else {
+						uint64_t backing_off = 0;
+						if (g_guest_address_space->BackingOffset(first_page, 4096u, &backing_off)) {
+							ptr               = reinterpret_cast<const uint8_t*>(backing_base + backing_off);
+							fv_slot           = {first_page, ptr, cur_ranges_gen, active_fv_gen};
+							page_proven_clean = true;
+						}
+					}
+				} else if (IsGpuAddressRange(head.address, run_size) &&
+				           !(buffers.IsRegionGpuModified(head.address, run_size) &&
+				             buffers.HasGpuDirtyBytes(head.address, run_size)) &&
+				           !buffers.HasPendingReadback(head.address, run_size) &&
+				           (direct_empty || buffers.DirectRangeQuiet(head.address, run_size)) &&
+				           !GuestImageReadArmed(head.address, run_size)) {
+					if (fv_slot.page == first_page && fv_slot.ranges_gen == cur_ranges_gen &&
+					    fv_slot.backing != nullptr) {
+						ptr = fv_slot.backing;
+					} else {
+						uint64_t backing_off = 0;
+						if (g_guest_address_space->BackingOffset(first_page, 4096u, &backing_off)) {
+							ptr     = reinterpret_cast<const uint8_t*>(backing_base + backing_off);
+							fv_slot = {first_page, ptr, cur_ranges_gen, 0u};
+						}
+					}
+				}
+				if (ptr != nullptr) {
+					if (!GuestBackingStore::FastMemEqual(ptr + (head.address & 0xfffu),
+					                                     log.bytes.data() + head.first,
+					                                     static_cast<size_t>(run_size))) {
+						const auto flushed = flush();
+						if (flushed != Result::Unchanged) {
+							return flushed;
+						}
+						stop = index;
+						return Result::Changed;
+					}
+					stats.entries_fast += next - index;
+					++stats.runs;
+					if (page_proven_clean) {
+						last_page = first_page >> 12u;
+					}
+					index     = next;
+					continue;
+				}
+			}
+		}
+
+		// Prove the run's pages (one question per page, answers shared through the session's page cache).
+		bool clean = IsGpuAddressRange(head.address, run_size);
+		if (clean) {
+			const uint64_t last = (head.address + run_size - 1u) >> 12u;
+			for (uint64_t page = head.address >> 12u; page <= last; ++page) {
+				if (page == last_page) {
+					continue;
+				}
+				auto& slot = pages[page % OrdinaryReadPageCache::kSlots];
+				if (slot != page) {
+					const uint64_t base = page << 12u;
+					if (!IsGpuAddressRange(base, 4096u)) {
+						clean = false;
+						break;
+					}
+
+					// A page with command-processor writes still pending is left to the
+					// readers, which put them over guest memory.
+					const bool whole_page_clean = !buffers.IsRegionGpuModified(base, 4096u) &&
+					                              !buffers.HasPendingReadback(base, 4096u) &&
+					                              (direct_empty || buffers.DirectRangeQuiet(base, 4096u));
+					if (whole_page_clean) {
+						slot      = page;
+						last_page = page;
+					} else {
+						const uint64_t sub_begin  = std::max(head.address, base);
+						const uint64_t sub_end    = std::min(head.address + run_size, base + 4096u);
+						const uint64_t sub_size   = sub_end - sub_begin;
+						const uint64_t wait_start = srt_classes ? SrtClassesNowNs() : 0;
+						const bool     sub_busy   = buffers.WaitPendingReadbacks(sub_begin, sub_size);
+						if (srt_classes) SrtClassesWait("verify", run_class, sub_begin, SrtClassesNowNs() - wait_start);
+						if (sub_busy || (buffers.IsRegionGpuModified(sub_begin, sub_size) &&
+						                 buffers.HasGpuDirtyBytes(sub_begin, sub_size))) {
+							clean = false;
+							break;
+						}
+					}
+				} else {
+					last_page = page;
+				}
+			}
+		}
+		if (!clean) {
+			const auto flushed = flush();
+			if (flushed != Result::Unchanged) {
+				return flushed;
+			}
+			stop = index;
+			return Result::NeedsReader;
+		}
+		const uint8_t* const expected = log.bytes.data() + head.first;
+		if (head.kind == Ir::ReadLog::Kind::Ordinary) {
+			// The ordinary hook said "clean": the reader copies from the guest address itself (through ReadGuestPlain, so the
+			// compare must see the same bytes without a fault on a page under the image read watch).
+			bool same = true;
+			if (GuestImageReadArmed(head.address, run_size)) {
+				thread_local std::vector<uint8_t> watched;
+				watched.resize(run_size);
+				ReadGuestPlain(watched.data(), head.address, run_size);
+				same = std::memcmp(watched.data(), expected, static_cast<size_t>(run_size)) == 0;
+			} else {
+				same = std::memcmp(reinterpret_cast<const void*>(head.address), expected, static_cast<size_t>(run_size)) == 0;
+			}
+			if (!same) {
+				stop = index;
+				return Result::Changed;
+			}
+			stats.entries_fast += next - index;
+			++stats.runs;
+		} else {
+			spans[pending]        = {head.address, expected, run_size};
+			span_entry[pending]   = index;
+			span_entries[pending] = next - index;
+			if (++pending == kMaxPending) {
+				const auto flushed = flush();
+				if (flushed != Result::Unchanged) {
+					return flushed;
+				}
+			}
+		}
+		index = next;
+	}
+	const auto flushed = flush();
+	if (flushed != Result::Unchanged) {
+		return flushed;
+	}
+	stop = count;
+	return Result::Unchanged;
+}
+
+uint64_t TryClampReservedRangeSize(uint64_t vaddr, uint64_t size) {
+	return g_virtual_ranges != nullptr ? g_virtual_ranges->ClampReservedRangeSize(vaddr, size) : 0;
+}
+
+uint64_t ClampRangeSizeAhead(uint64_t vaddr, uint64_t size, uint64_t* generation) {
+	return g_virtual_ranges != nullptr ? g_virtual_ranges->ClampRangeSizeAt(vaddr, size, *generation) : 0;
+}
+
+uint64_t RangesGeneration() {
+	return g_virtual_ranges != nullptr ? g_virtual_ranges->Generation() : 0;
+}
+
+uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size) {
+	EXIT_IF(g_virtual_ranges == nullptr);
+
+	const auto clamped_size = g_virtual_ranges->ClampRangeSize(vaddr, size);
+	if (clamped_size == 0) {
+		if (const auto* context = t_clamp_context; context != nullptr) {
+			const auto* v = context->vsharp;
+			std::fprintf(stderr,
+			             "INVALID_ADDRESS_BINDING shader=0x%016llx resource=%u written=%d vsharp=%08x %08x %08x %08x frame=%u\n",
+			             static_cast<unsigned long long>(context->shader_hash), context->resource, context->written ? 1 : 0,
+			             v != nullptr ? v[0] : 0u, v != nullptr ? v[1] : 0u, v != nullptr ? v[2] : 0u,
+			             v != nullptr ? v[3] : 0u, Graphics::DebugPresentCount().load());
+		}
+		ReportRecentUnmaps(vaddr, size);
+		EXIT("Memory: attempted to access invalid address 0x%016" PRIx64 " with size 0x%016" PRIx64
+		     "\n",
+		     vaddr, size);
+	}
+	if (clamped_size != size) {
+		LOGF("Memory: clamped buffer range addr=0x%016" PRIx64 " size=0x%016" PRIx64
+		     " to 0x%016" PRIx64 "\n",
+		     vaddr, size, clamped_size);
+	}
+	return clamped_size;
+}
+
+void WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept {
+	if (!TryWriteBacking(vaddr, data, size)) {
+		EXIT("Memory: required direct-backing write failed, addr=0x%016" PRIx64
+		     " size=0x%016" PRIx64 "\n",
+		     vaddr, size);
+	}
+}
+
+void InvalidateMemory(uint64_t vaddr, uint64_t size) {
+	if (size == 0) {
+		return;
+	}
+	(void)GetGpuResources().InvalidateMemory(vaddr, size);
+}
+
+void InstallGpuResources(Graphics::RenderContext* resources) noexcept {
+	EXIT_IF(resources != nullptr && g_gpu_resources != nullptr);
+	g_gpu_resources = resources;
+	// Only used by materialization ahead of the GPU thread; no effect otherwise.
+	Graphics::ShaderRecompiler::IR::SetAheadReadHook(resources != nullptr ? &AheadReadBacking : nullptr);
+	Graphics::ShaderRecompiler::IR::SetPlainReadHook(resources != nullptr ? &ReadGuestPlain : nullptr);
+	// Only used by ReadsUnchangedFast; no effect otherwise.
+	Graphics::ShaderRecompiler::IR::SetFastVerifyHook(resources != nullptr ? &FastVerifyLoggedReads : nullptr);
+	// After Senaxx/KytyPS5 94e3298: the resource walker's ordinary reads take bytes the GPU has not written from the
+	// backing store and download only GPU-written ones, instead of faulting on pages protected for other bytes (each
+	// fault drained the GPU).
+	if (resources != nullptr) {
+		Graphics::ShaderRecompiler::IR::SetOrdinaryReadHook(&OrdinaryReadBufferBacking);
+		Graphics::ShaderRecompiler::IR::SetOrdinaryReadSessionHook(&SrtReadSession);
+	}
+}
+
+bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept {
+	if (g_gpu_resources != nullptr && g_gpu_resources->HandleFault(access, fault_vaddr)) return true;
+	NoteRefusal(fault_vaddr);
+	return WaitReplaceGap(fault_vaddr); // KYTY_FIX_REPLACE_GAP
+}
+
+// KYTY_TRACE_REPLACE_LIVE=1 (diagnostic): every MAP_FIXED map or reserve that replaces mapped memory (on Windows through
+// ReplaceFixedRangeWithReserved, with a gap), the first 64 in full, then a count every 256: the call, the range, how much
+// of it was mapped, the calling guest thread, and for a direct map whether every replaced direct range already maps the
+// same backing (same=1: on the PS5 the call changes only the attributes).
+static void TraceReplaceLive(const char* kind, uint64_t vaddr, uint64_t len, int64_t direct_offset) {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_TRACE_REPLACE_LIVE");
+		return value != nullptr && value[0] == '1';
+	}();
+	if (!on || g_virtual_ranges == nullptr || len == 0) return;
+	const auto end       = vaddr + len;
+	uint64_t   mapped    = 0;
+	uint32_t   ranges    = 0;
+	bool       same      = direct_offset >= 0;
+	auto       current   = vaddr;
+	while (current < end) {
+		VirtualRanges::Range range {};
+		if (!g_virtual_ranges->Query(current, 1, &range) || range.start >= end) break;
+		const auto start = std::max(current, range.start);
+		const auto stop  = std::min(end, range.start + range.size);
+		if (IsCommittedRangeType(range.type)) {
+			mapped += stop - start;
+			ranges++;
+			same = same && range.type == VirtualRangeType::Direct &&
+			       range.offset + (start - range.start) == static_cast<uint64_t>(direct_offset) + (start - vaddr);
+		}
+		current = stop;
+	}
+	if (mapped == 0) return;
+	static std::atomic<uint64_t> count {0};
+	const auto                   n = count.fetch_add(1, std::memory_order_relaxed) + 1u;
+	if (n > 64u && (n & 255u) != 0u) return;
+	char thread_name[64] = "(host thread)";
+	if (auto self = Libs::LibKernel::PthreadSelfOrNull(); self != nullptr) {
+		if (Libs::LibKernel::PthreadGetname(self, thread_name) != 0) std::snprintf(thread_name, sizeof(thread_name), "(unnamed)");
+	}
+	std::fprintf(stderr, "REPLACE_LIVE n=%llu kind=%s addr=0x%016llx len=0x%llx mapped=0x%llx ranges=%u same=%d thread=%s frame=%u\n",
+	             static_cast<unsigned long long>(n), kind, static_cast<unsigned long long>(vaddr),
+	             static_cast<unsigned long long>(len), static_cast<unsigned long long>(mapped), ranges, same ? 1 : 0,
+	             thread_name, Graphics::DebugPresentCount().load());
+}
+
+void ReportUnhandledFaultPage(uint64_t vaddr) noexcept {
+	const auto page = vaddr & ~uint64_t {0x3fff};
+	std::fprintf(stderr, "FAULT_PAGE addr=0x%016llx frame=%u\n", static_cast<unsigned long long>(vaddr),
+	             Graphics::DebugPresentCount().load());
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	MEMORY_BASIC_INFORMATION mbi {};
+	if (VirtualQuery(reinterpret_cast<const void*>(vaddr), &mbi, sizeof(mbi)) != 0) {
+		std::fprintf(stderr,
+		             "FAULT_PAGE host base=0x%016llx size=0x%llx alloc_base=0x%016llx state=0x%lx protect=0x%lx type=0x%lx "
+		             "(state 0x1000 commit 0x2000 reserve 0x10000 free; protect 0x2 readonly 0x4 readwrite 0x1 noaccess)\n",
+		             static_cast<unsigned long long>(reinterpret_cast<uint64_t>(mbi.BaseAddress)),
+		             static_cast<unsigned long long>(mbi.RegionSize),
+		             static_cast<unsigned long long>(reinterpret_cast<uint64_t>(mbi.AllocationBase)),
+		             static_cast<unsigned long>(mbi.State), static_cast<unsigned long>(mbi.Protect),
+		             static_cast<unsigned long>(mbi.Type));
+	}
+#endif
+	if (g_virtual_ranges != nullptr) {
+		VirtualRanges::Range range {};
+		if (g_virtual_ranges->Query(vaddr, 0, &range)) {
+			std::fprintf(stderr, "FAULT_PAGE guest range=0x%016llx+0x%llx type=%s prot=0x%x offset=0x%llx name=%.32s\n",
+			             static_cast<unsigned long long>(range.start), static_cast<unsigned long long>(range.size),
+			             std::string(magic_enum::enum_name(range.type)).c_str(), static_cast<unsigned>(range.protection),
+			             static_cast<unsigned long long>(range.offset), range.name);
+		} else {
+			std::fprintf(stderr, "FAULT_PAGE guest range=none\n");
+		}
+	}
+	if (g_gpu_resources != nullptr) {
+		auto& pages = g_gpu_resources->GetPageManager();
+		std::fprintf(stderr, "FAULT_PAGE renderer mapped=%d image_read=%d watchers_allow_write=%d\n",
+		             g_gpu_resources->IsMapped(vaddr, 1) ? 1 : 0, pages.ImageReadArmed(vaddr) ? 1 : 0,
+		             pages.WatchersAllow(vaddr, true) ? 1 : 0);
+	}
+	std::fprintf(stderr, "FAULT_PAGE at_refusal taken=%d in_gap=%d owner=%d begin=0x%016llx end=0x%016llx opened=%llu\n",
+	             t_refusal.taken ? 1 : 0, t_refusal.in_gap ? 1 : 0, t_refusal.owner ? 1 : 0,
+	             static_cast<unsigned long long>(t_refusal.begin), static_cast<unsigned long long>(t_refusal.end),
+	             static_cast<unsigned long long>(t_refusal.opened));
+	std::fprintf(stderr, "FAULT_PAGE replace_gap now in=%d begin=0x%016llx end=0x%016llx opened=%llu fix=%d\n",
+	             InReplaceGap(vaddr) ? 1 : 0,
+	             static_cast<unsigned long long>(g_replace_gap.begin.load(std::memory_order_acquire)),
+	             static_cast<unsigned long long>(g_replace_gap.end.load(std::memory_order_acquire)),
+	             static_cast<unsigned long long>(g_replace_gap.opened.load(std::memory_order_relaxed)),
+	             ReplaceGapFixEnabled() ? 1 : 0);
+	ReportRecentUnmaps(page, 0x4000);
+	std::fflush(stderr);
+}
+
+void ReadGuestPlain(void* dst, uint64_t vaddr, uint64_t size) {
+	if (g_gpu_resources == nullptr) {
+		std::memcpy(dst, reinterpret_cast<const void*>(vaddr), size);
+		return;
+	}
+	constexpr uint64_t page_size = 0x1000;
+	const auto&        pages     = g_gpu_resources->GetPageManager();
+	const uint64_t     last      = vaddr + size;
+	auto*              out       = static_cast<uint8_t*>(dst);
+	for (uint64_t address = vaddr; address < last;) {
+		// A run of pages of one kind, up to the end of the range.
+		const bool watched = pages.ImageReadBypass(address);
+		uint64_t   end     = (address & ~(page_size - 1u)) + page_size;
+		while (end < last && pages.ImageReadBypass(end) == watched) {
+			end += page_size;
+		}
+		end = std::min(end, last);
+		if (!watched || !TryReadBacking(address, out + (address - vaddr), end - address)) {
+			std::memcpy(out + (address - vaddr), reinterpret_cast<const void*>(address), end - address);
+		} else {
+			Graphics::TextureCache::NoteImageReadPlain(end - address);
+		}
+		address = end;
+	}
+}
+
+bool GuestImageReadArmed(uint64_t vaddr, uint64_t size) {
+	return g_gpu_resources != nullptr && g_gpu_resources->GetPageManager().ImageReadArmedInRange(vaddr, size);
+}
+
+const void* GuestBytesForKernelRead(const void* guest, size_t size, std::vector<uint8_t>& scratch) {
+	if (!GuestImageReadArmed(reinterpret_cast<uint64_t>(guest), size)) {
+		return guest;
+	}
+	scratch.resize(size);
+	std::memcpy(scratch.data(), guest, size);
+	return scratch.data();
+}
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+static int GuardedCopyFilter(unsigned long code) {
+	return code == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
+}
+
+static bool TryGuardedCopy(void* dst, const void* src, size_t size) {
+	__try {
+		std::memcpy(dst, src, size);
+		return true;
+	} __except (GuardedCopyFilter(GetExceptionCode())) {
+		return false;
+	}
+}
+#endif
+
+bool GuardedGuestCopy(void* dst, const void* src, size_t size) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	const auto s = reinterpret_cast<uint64_t>(src);
+	const auto d = reinterpret_cast<uint64_t>(dst);
+	if (size == 0 || (d < s + size && s < d + size)) {
+		return false;
+	}
+	return TryGuardedCopy(dst, src, size);
+#else
+	(void)dst;
+	(void)src;
+	(void)size;
+	return false;
+#endif
+}
+
+struct PrtAperture {
+	uint64_t address = 0;
+	uint64_t size    = 0;
+};
+
+constexpr int      PRT_APERTURE_MAX_INDEX = 2;
+constexpr uint64_t PRT_PAGE_SIZE          = 0x4000;
+constexpr uint64_t PRT_APERTURE_START     = 0x0f00000000ull;
+constexpr uint64_t PRT_APERTURE_END       = 0xfc00000000ull;
+
+static std::array<PrtAperture, PRT_APERTURE_MAX_INDEX + 1> g_prt_apertures {};
+static Common::Mutex                                       g_prt_aperture_mutex;
+
+static bool IsInPrtAperture(uint64_t address, uint64_t size = 1) {
+	if (size == 0 || UINT64_MAX - address < size) {
+		return false;
+	}
+	Common::LockGuard lock(g_prt_aperture_mutex);
+
+	for (const auto& aperture: g_prt_apertures) {
+		if (address >= aperture.address) {
+			const auto offset = address - aperture.address;
+			if (offset < aperture.size && size <= aperture.size - offset) {
+				return true;
+			}
+		}
+	}
+
+	return false;
+}
+
+bool TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size) {
+	return g_guest_address_space->CopySparseMemory<false>(vaddr, data, size);
+}
+
+bool CopySparseMemory(uint64_t vaddr, void* data, uint64_t size) {
+	return g_guest_address_space->CopySparseMemory<true>(vaddr, data, size);
+}
+
+static bool SelfTestSub64SharedPlaceholderAlias() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	constexpr uint64_t PageSize    = 0x4000;
+	const auto         granularity = g_guest_address_space->GetGranularity();
+	if (granularity < PageSize * 2u) {
+		LOGF_COLOR(
+		    Log::Color::Yellow,
+		    "\t direct-memory sub-64K placeholder self-test skipped: granularity too small\n");
+		return true;
+	}
+
+	const auto base = FindGuestFreeRange(0, granularity, granularity);
+	if (base == 0) {
+		LOGF_COLOR(Log::Color::Red,
+		           "\t direct-memory sub-64K placeholder self-test: reserve unavailable\n");
+		return false;
+	}
+
+	const auto alias          = base + PageSize;
+	bool       ok             = false;
+	auto       failure_reason = GuestBackingStore::FailureReason::None;
+	if (g_guest_address_space->MapBacking(alias, PageSize, PageSize, VirtualMemory::Mode::ReadWrite,
+	                                      &failure_reason)) {
+		auto* ptr = reinterpret_cast<uint64_t*>(alias);
+		*ptr      = 0x4b59545953553634ull; // "KYTYSU64"
+		ok        = (*ptr == 0x4b59545953553634ull);
+		std::memset(ptr, 0, PageSize);
+
+		ok = g_guest_address_space->UnmapBacking(alias, PageSize) && ok;
+	}
+
+	LOGF_COLOR(
+	    ok ? Log::Color::Green : Log::Color::Red,
+	    "\t direct-memory sub-64K placeholder self-test: %s%s%s\n", ok ? "ok" : "failed",
+	    ok ? "" : ", reason = ", ok ? "" : GuestBackingStore::GetFailureReasonName(failure_reason));
+	return ok;
+#else
+	return true;
+#endif
+}
+
+static bool ReplaceFixedRangeWithReserved(uint64_t start, uint64_t size);
+
+void Initialize() {
+	g_flexible_memory_size_frozen = true;
+	VirtualMemory::Init();
+	g_guest_address_space = std::make_unique<GuestAddressSpace>(PhysicalMemory::TotalSize());
+	g_physical_memory     = std::make_unique<PhysicalMemory>();
+	g_flexible_memory     = std::make_unique<FlexibleMemory>();
+	g_pooled_memory       = std::make_unique<PooledMemory>();
+	g_virtual_ranges      = std::make_unique<VirtualRanges>();
+	EXIT_IF(!g_guest_address_space->SelfTest());
+	EXIT_IF(!SelfTestSub64SharedPlaceholderAlias());
+}
+
+void Shutdown() {
+	g_pooled_memory.reset();
+	g_flexible_memory.reset();
+	g_physical_memory.reset();
+	g_virtual_ranges.reset();
+	g_guest_address_space.reset();
+}
+
+struct AlignedPos {
+	uint64_t value = 0;
+	bool     valid = false;
+};
+
+static constexpr AlignedPos GetAlignedPos(uint64_t pos, size_t alignment) {
+	if (alignment == 0) {
+		return {pos, true};
+	}
+
+	const auto remainder = pos % alignment;
+	const auto increment = (remainder != 0 ? alignment - remainder : 0);
+	if (increment > UINT64_MAX - pos) {
+		return {};
+	}
+
+	return {pos + increment, true};
+}
+
+static_assert(!GetAlignedPos(UINT64_MAX - 1, 4).valid);
+
+void RegisterCallbacks(callback_func_t alloc_func, callback_func_t free_func) {
+	EXIT_IF(g_alloc_callback != nullptr || g_free_callback != nullptr);
+	EXIT_IF(alloc_func == nullptr || free_func == nullptr);
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	g_alloc_callback = alloc_func;
+	g_free_callback  = free_func;
+
+	g_physical_memory->GetMutex().Lock();
+	for (const auto& [vaddr_key, b]: g_physical_memory->GetMappings()) {
+		(void)vaddr_key;
+		if (b.map_vaddr != 0 && b.map_size != 0) {
+			g_alloc_callback(b.map_vaddr, b.map_size);
+		}
+	}
+	g_physical_memory->GetMutex().Unlock();
+
+	g_flexible_memory->GetMutex().Lock();
+	for (const auto& b: g_flexible_memory->GetBlocks()) {
+		g_alloc_callback(b.map_vaddr, b.map_size);
+	}
+	g_flexible_memory->GetMutex().Unlock();
+
+	for (const auto& mapping: g_pooled_memory->GetMappings()) {
+		g_alloc_callback(mapping.vaddr, mapping.size);
+	}
+}
+
+void SetFlexibleMemorySize(uint64_t size) {
+	constexpr uint64_t GuestPageSize = 0x4000;
+	EXIT_IF(g_flexible_memory_size_frozen || g_guest_address_space != nullptr);
+	EXIT_IF(size == 0 || (size & (GuestPageSize - 1u)) != 0 || size >= PhysicalMemory::TotalSize());
+	g_flexible_memory_size = size;
+	LOGF("\t flexible memory size = 0x%016" PRIx64 " (%" PRIu64 " MiB)\n", size,
+	     size / (1024ull * 1024ull));
+}
+
+bool PhysicalMemory::Alloc(uint64_t search_start, uint64_t search_end, size_t len, size_t alignment,
+                           uint64_t* phys_addr_out, int memory_type, AllocationKind kind) {
+	if (phys_addr_out == nullptr) {
+		return false;
+	}
+
+	Common::LockGuard lock(m_mutex);
+
+	search_end = std::min<uint64_t>(search_end, Size());
+	if (search_start >= search_end) {
+		return false;
+	}
+
+	auto range = m_free.upper_bound(search_start);
+	if (range != m_free.begin()) {
+		range--;
+	}
+	for (; range != m_free.end() && range->first < search_end; ++range) {
+		const auto range_end   = std::min<uint64_t>(range->first + range->second, search_end);
+		const auto lower_bound = std::max(range->first, search_start);
+		const auto aligned     = GetAlignedPos(lower_bound, alignment);
+		const auto free_pos    = aligned.value;
+		if (!aligned.valid || free_pos < lower_bound || free_pos > range_end ||
+		    len > range_end - free_pos) {
+			continue;
+		}
+
+		AllocatedBlock b {};
+		b.size           = len;
+		b.start_addr     = free_pos;
+		b.gpu_mode       = GpuAccessMode::NoAccess;
+		b.map_size       = 0;
+		b.map_vaddr      = 0;
+		b.prot           = 0;
+		b.mode           = VirtualMemory::Mode::NoAccess;
+		b.memory_type    = memory_type;
+		b.kind           = kind;
+
+		RemoveFreeRange(m_free, free_pos, len);
+		EXIT_IF(!m_physical.emplace(b.start_addr, b).second);
+		if (kind == AllocationKind::Automatic) {
+			AddFreeRange(m_automatic_free, free_pos, len);
+		}
+
+		*phys_addr_out = free_pos;
+		return true;
+	}
+
+	return false;
+}
+
+bool PhysicalMemory::Available(uint64_t search_start, uint64_t search_end, size_t alignment,
+                               uint64_t* phys_addr_out, uint64_t* size_out) {
+	if (phys_addr_out == nullptr || size_out == nullptr) {
+		return false;
+	}
+
+	Common::LockGuard lock(m_mutex);
+
+	search_end = std::min<uint64_t>(search_end, Size());
+	if (search_start >= search_end) {
+		return false;
+	}
+
+	uint64_t best_addr = 0;
+	uint64_t best_size = 0;
+
+	for (const auto& [range_start, range_size]: m_free) {
+		if (range_start >= search_end) {
+			break;
+		}
+		const auto range_end   = std::min<uint64_t>(range_start + range_size, search_end);
+		const auto lower_bound = std::max(range_start, search_start);
+		const auto aligned     = GetAlignedPos(lower_bound, alignment);
+		const auto free_pos    = aligned.value;
+		if (aligned.valid && free_pos >= lower_bound && free_pos < range_end &&
+		    range_end - free_pos > best_size) {
+			best_addr = free_pos;
+			best_size = range_end - free_pos;
+		}
+	}
+
+	if (best_size == 0) {
+		return false;
+	}
+
+	*phys_addr_out = best_addr;
+	*size_out      = best_size;
+	return true;
+}
+
+void PhysicalMemory::RemoveFreeRange(std::map<uint64_t, uint64_t>& ranges, uint64_t start,
+                                     uint64_t size) {
+	const auto end   = start + size;
+	auto       range = ranges.upper_bound(start);
+	if (range != ranges.begin()) {
+		--range;
+	}
+	while (range != ranges.end() && range->first < end) {
+		const auto range_start = range->first;
+		const auto range_end   = range_start + range->second;
+		if (range_end <= start) {
+			++range;
+			continue;
+		}
+		range = ranges.erase(range);
+		if (range_start < start) {
+			ranges.emplace(range_start, start - range_start);
+		}
+		if (end < range_end) {
+			ranges.emplace(end, range_end - end);
+		}
+	}
+}
+
+void PhysicalMemory::AddFreeRange(std::map<uint64_t, uint64_t>& ranges, uint64_t start,
+                                  uint64_t size) {
+	auto end  = start + size;
+	auto next = ranges.lower_bound(start);
+	if (next != ranges.begin()) {
+		auto previous = std::prev(next);
+		if (previous->first + previous->second >= start) {
+			start = previous->first;
+			end   = std::max(end, previous->first + previous->second);
+			next  = ranges.erase(previous);
+		}
+	}
+	while (next != ranges.end() && next->first <= end) {
+		end  = std::max(end, next->first + next->second);
+		next = ranges.erase(next);
+	}
+	ranges.emplace(start, end - start);
+}
+
+bool PhysicalMemory::ReserveAutomatic(uint64_t size, PhysicalRanges* ranges) {
+	Common::LockGuard lock(m_mutex);
+	for (const auto& [start, available]: m_automatic_free) {
+		const auto length = std::min(size, available);
+		ranges->emplace_back(start, length);
+		size -= length;
+		if (size == 0) {
+			for (const auto& [offset, length]: *ranges) {
+				RemoveFreeRange(m_automatic_free, offset, length);
+			}
+			return true;
+		}
+	}
+	ranges->clear();
+	return false;
+}
+
+void PhysicalMemory::RestoreAutomatic(const PhysicalRanges& ranges) {
+	Common::LockGuard lock(m_mutex);
+	for (const auto& [start, size]: ranges) {
+		AddFreeRange(m_automatic_free, start, size);
+	}
+}
+
+void PhysicalMemory::ReclaimAutomatic(uint64_t start, uint64_t size) {
+	const auto end   = start + size;
+	auto       owner = m_physical.upper_bound(start);
+	if (owner != m_physical.begin()) {
+		--owner;
+	}
+	bool automatic = false;
+	for (; owner != m_physical.end() && owner->first < end; ++owner) {
+		const auto& block = owner->second;
+		if (block.kind != AllocationKind::Automatic || block.start_addr + block.size <= start) {
+			continue;
+		}
+		const auto first = std::max(start, block.start_addr);
+		const auto last  = std::min(end, block.start_addr + block.size);
+		AddFreeRange(m_automatic_free, first, last - first);
+		automatic = true;
+	}
+	if (automatic) {
+		for (const auto& [vaddr_key, mapping]: m_mappings) {
+			(void)vaddr_key;
+			const auto first = std::max(start, mapping.start_addr);
+			const auto last  = std::min(end, mapping.start_addr + mapping.size);
+			if (first < last) {
+				RemoveFreeRange(m_automatic_free, first, last - first);
+			}
+		}
+	}
+}
+
+bool PhysicalMemory::Release(uint64_t start, size_t len, uint64_t* vaddr, uint64_t* size,
+                             GpuAccessMode* gpu_mode) {
+	EXIT_IF(vaddr == nullptr);
+	EXIT_IF(size == nullptr);
+	EXIT_IF(gpu_mode == nullptr);
+
+	Common::LockGuard lock(m_mutex);
+
+	auto next = m_physical.upper_bound(start);
+	if (next == m_physical.begin()) {
+		return false;
+	}
+	auto  it = std::prev(next);
+	auto& b  = it->second;
+	if (b.kind == AllocationKind::Pooled || start < b.start_addr ||
+	    start >= b.start_addr + b.size || len > b.start_addr + b.size - start) {
+		return false;
+	}
+
+	if (b.kind == AllocationKind::Automatic) {
+		RemoveFreeRange(m_automatic_free, start, len);
+	}
+
+	if (start == b.start_addr && len == b.size) {
+		*vaddr    = b.map_vaddr;
+		*size     = b.map_size;
+		*gpu_mode = b.gpu_mode;
+
+		m_physical.erase(it);
+		AddFreeRange(m_free, start, len);
+		return true;
+	}
+	if (start > b.start_addr && start + len < b.start_addr + b.size) {
+		auto old_start = b.start_addr;
+		auto old_end   = b.start_addr + b.size;
+
+		*vaddr    = (b.map_vaddr != 0 ? b.map_vaddr + (start - old_start) : 0);
+		*size     = (b.map_vaddr != 0 ? len : 0);
+		*gpu_mode = b.gpu_mode;
+
+		AllocatedBlock right = b;
+		right.start_addr     = start + len;
+		right.size           = old_end - right.start_addr;
+		if (right.map_vaddr != 0) {
+			right.map_vaddr += right.start_addr - old_start;
+			right.map_size = right.size;
+		}
+
+		b.size = start - old_start;
+		if (b.map_vaddr != 0) {
+			b.map_size = b.size;
+		}
+
+		m_physical.emplace(right.start_addr, right);
+		AddFreeRange(m_free, start, len);
+		return true;
+	}
+	if (start == b.start_addr && len < b.size) {
+		*vaddr    = b.map_vaddr;
+		*size     = (b.map_vaddr != 0 ? len : 0);
+		*gpu_mode = b.gpu_mode;
+
+		AllocatedBlock remaining = b;
+		m_physical.erase(it);
+		remaining.start_addr += len;
+		remaining.size -= len;
+		if (remaining.map_vaddr != 0) {
+			remaining.map_vaddr += len;
+			remaining.map_size -= len;
+		}
+		m_physical.emplace(remaining.start_addr, remaining);
+		AddFreeRange(m_free, start, len);
+		return true;
+	}
+	if (start > b.start_addr && start + len == b.start_addr + b.size) {
+		*vaddr    = (b.map_vaddr != 0 ? b.map_vaddr + (start - b.start_addr) : 0);
+		*size     = (b.map_vaddr != 0 ? len : 0);
+		*gpu_mode = b.gpu_mode;
+
+		b.size = start - b.start_addr;
+		if (b.map_vaddr != 0) {
+			b.map_size = b.size;
+		}
+		AddFreeRange(m_free, start, len);
+		return true;
+	}
+
+	return false;
+}
+
+bool PhysicalMemory::Map(uint64_t vaddr, uint64_t phys_addr, size_t len, int prot,
+                         VirtualMemory::Mode mode, GpuAccessMode gpu_mode, const char* name,
+                         int memory_type) {
+	Common::LockGuard lock(m_mutex);
+
+	if (len == 0 || UINT64_MAX - phys_addr < len) {
+		return false;
+	}
+
+	auto current = phys_addr;
+	auto next    = m_physical.upper_bound(current);
+	if (next == m_physical.begin()) {
+		return false;
+	}
+	auto first = std::prev(next);
+	bool has_automatic = false;
+	while (current < phys_addr + len) {
+		auto block = m_physical.upper_bound(current);
+		if (block == m_physical.begin()) {
+			return false;
+		}
+		--block;
+		const auto block_end = block->second.start_addr + block->second.size;
+		if (block->second.kind == AllocationKind::Pooled || current < block->second.start_addr ||
+		    current >= block_end) {
+			return false;
+		}
+		has_automatic |= block->second.kind == AllocationKind::Automatic;
+		current = std::min<uint64_t>(phys_addr + len, block_end);
+		if (current < phys_addr + len) {
+			const auto following = std::next(block);
+			if (following == m_physical.end() || following->second.start_addr != current) {
+				return false;
+			}
+		}
+	}
+
+	AllocatedBlock mapping = first->second;
+	mapping.start_addr     = phys_addr;
+	mapping.size           = len;
+	mapping.map_vaddr      = vaddr;
+	mapping.map_size       = len;
+	mapping.host_vaddr     = vaddr;
+	mapping.host_size      = len;
+	mapping.prot           = prot;
+	mapping.mode           = mode;
+	mapping.gpu_mode       = gpu_mode;
+	mapping.memory_type    = memory_type;
+	CopyVirtualRangeName(mapping.name, name);
+	auto [inserted_it, inserted] = m_mappings.emplace(mapping.map_vaddr, mapping);
+	if (!inserted) {
+		DecHostRef(inserted_it->second.host_vaddr, inserted_it->second.host_size);
+		inserted_it->second = mapping;
+	}
+	IncHostRef(mapping.host_vaddr, mapping.host_size);
+	if (has_automatic) {
+		RemoveFreeRange(m_automatic_free, phys_addr, len);
+	}
+
+	return true;
+}
+
+bool PhysicalMemory::CanMapDirect(uint64_t phys_addr, size_t len) {
+	Common::LockGuard lock(m_mutex);
+
+	if (len == 0 || UINT64_MAX - phys_addr < len) {
+		return false;
+	}
+
+	const auto end     = phys_addr + len;
+	auto       current = phys_addr;
+	while (current < end) {
+		auto block = m_physical.upper_bound(current);
+		if (block == m_physical.begin()) {
+			return false;
+		}
+		--block;
+		const auto block_end = block->second.start_addr + block->second.size;
+		if (block->second.kind == AllocationKind::Pooled || current < block->second.start_addr ||
+		    current >= block_end) {
+			return false;
+		}
+		current = std::min(end, block_end);
+		if (current < end) {
+			const auto following = std::next(block);
+			if (following == m_physical.end() || following->second.start_addr != current) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+bool PhysicalMemory::ReleasePoolExpansion(uint64_t phys_addr, size_t len) {
+	Common::LockGuard lock(m_mutex);
+	const auto        it = m_physical.find(phys_addr);
+	if (it == m_physical.end() || it->second.kind != AllocationKind::Pooled ||
+	    it->second.size != len) {
+		return false;
+	}
+	m_physical.erase(it);
+	AddFreeRange(m_free, phys_addr, len);
+	return true;
+}
+
+bool PhysicalMemory::GetAllocatedSpan(uint64_t phys_addr, size_t len,
+                                      std::vector<AllocatedBlock>* blocks) {
+	EXIT_IF(blocks == nullptr);
+	blocks->clear();
+	if (len == 0 || UINT64_MAX - phys_addr < len) {
+		return false;
+	}
+
+	Common::LockGuard lock(m_mutex);
+	const auto        end     = phys_addr + len;
+	auto              current = phys_addr;
+	while (current < end) {
+		auto block = m_physical.upper_bound(current);
+		if (block == m_physical.begin()) {
+			blocks->clear();
+			return false;
+		}
+		--block;
+		const auto block_end = block->second.start_addr + block->second.size;
+		if (block->second.kind == AllocationKind::Pooled || current < block->second.start_addr ||
+		    current >= block_end) {
+			blocks->clear();
+			return false;
+		}
+
+		auto part       = block->second;
+		part.start_addr = current;
+		part.size       = std::min(end, block_end) - current;
+		blocks->push_back(part);
+		current += part.size;
+		if (current < end) {
+			const auto following = std::next(block);
+			if (following == m_physical.end() || following->second.start_addr != current) {
+				blocks->clear();
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+bool PhysicalMemory::Unmap(uint64_t vaddr, uint64_t size, GpuAccessMode* gpu_mode,
+                           uint64_t* host_vaddr_to_release) {
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+	if (g_test_physical_memory_unmaps_before_failure == 0) {
+		g_test_physical_memory_unmaps_before_failure = UINT32_MAX;
+		return false;
+	}
+	if (g_test_physical_memory_unmaps_before_failure != UINT32_MAX) {
+		g_test_physical_memory_unmaps_before_failure--;
+	}
+#endif
+
+	EXIT_IF(gpu_mode == nullptr);
+
+	Common::LockGuard lock(m_mutex);
+
+	if (host_vaddr_to_release != nullptr) {
+		*host_vaddr_to_release = 0;
+	}
+
+	auto it = m_mappings.upper_bound(vaddr);
+	if (it == m_mappings.begin()) {
+		return false;
+	}
+	--it;
+	auto& b = it->second;
+	if (vaddr < b.map_vaddr || vaddr >= b.map_vaddr + b.map_size ||
+	    size > b.map_vaddr + b.map_size - vaddr) {
+		return false;
+	}
+
+	*gpu_mode             = b.gpu_mode;
+	const auto phys_addr  = b.start_addr + vaddr - b.map_vaddr;
+	const auto host_vaddr = b.host_vaddr;
+	const auto host_size  = b.host_size;
+	if (vaddr == b.map_vaddr && size == b.map_size) {
+		m_mappings.erase(it);
+		if (DecHostRef(host_vaddr, host_size) && host_vaddr_to_release != nullptr &&
+		    host_vaddr != 0 && host_size != 0) {
+			*host_vaddr_to_release = host_vaddr;
+		}
+	} else if (vaddr > b.map_vaddr && vaddr + size < b.map_vaddr + b.map_size) {
+		AllocatedBlock right = b;
+		right.start_addr += (vaddr + size) - b.map_vaddr;
+		right.size      = b.map_vaddr + b.map_size - (vaddr + size);
+		right.map_size  = right.size;
+		right.map_vaddr = vaddr + size;
+		b.size          = vaddr - b.map_vaddr;
+		b.map_size      = b.size;
+		m_mappings.emplace_hint(std::next(it), right.map_vaddr, right);
+		IncHostRef(right.host_vaddr, right.host_size);
+	} else if (vaddr == b.map_vaddr) {
+		auto  node = m_mappings.extract(it);
+		auto& nb   = node.mapped();
+		nb.start_addr += size;
+		nb.size -= size;
+		nb.map_vaddr += size;
+		nb.map_size -= size;
+		node.key() = nb.map_vaddr;
+		m_mappings.insert(std::move(node));
+	} else {
+		b.size     = vaddr - b.map_vaddr;
+		b.map_size = b.size;
+	}
+	ReclaimAutomatic(phys_addr, size);
+	return true;
+}
+
+void PhysicalMemory::ProtectMapping(uint64_t vaddr, uint64_t size, int prot,
+                                    VirtualMemory::Mode mode, GpuAccessMode gpu_mode) {
+	Common::LockGuard lock(m_mutex);
+	if (size == 0 || UINT64_MAX - vaddr < size) {
+		return;
+	}
+
+	const auto end = vaddr + size;
+	auto       it  = m_mappings.upper_bound(vaddr);
+	if (it != m_mappings.begin()) {
+		auto prev = std::prev(it);
+		if (prev->second.map_vaddr + prev->second.map_size > vaddr) {
+			it = prev;
+		}
+	}
+
+	while (it != m_mappings.end() && it->second.map_vaddr < end) {
+		const auto block_end     = it->second.map_vaddr + it->second.map_size;
+		const auto overlap_start = std::max(vaddr, it->second.map_vaddr);
+		const auto overlap_end   = std::min(end, block_end);
+		if (overlap_start == it->second.map_vaddr && overlap_end == block_end) {
+			it->second.prot     = prot;
+			it->second.mode     = mode;
+			it->second.gpu_mode = gpu_mode;
+			++it;
+			continue;
+		}
+
+		const AllocatedBlock block = it->second;
+		auto                 next  = m_mappings.erase(it);
+		DecHostRef(block.host_vaddr, block.host_size);
+
+		if (block.map_vaddr < overlap_start) {
+			auto left     = block;
+			left.size     = overlap_start - block.map_vaddr;
+			left.map_size = left.size;
+			m_mappings.emplace_hint(next, left.map_vaddr, left);
+			IncHostRef(left.host_vaddr, left.host_size);
+		}
+		auto middle       = block;
+		middle.start_addr = block.start_addr + overlap_start - block.map_vaddr;
+		middle.size       = overlap_end - overlap_start;
+		middle.map_vaddr  = overlap_start;
+		middle.map_size   = middle.size;
+		middle.prot       = prot;
+		middle.mode       = mode;
+		middle.gpu_mode   = gpu_mode;
+		m_mappings.emplace_hint(next, middle.map_vaddr, middle);
+		IncHostRef(middle.host_vaddr, middle.host_size);
+		if (overlap_end < block_end) {
+			auto right       = block;
+			right.start_addr = block.start_addr + overlap_end - block.map_vaddr;
+			right.size       = block_end - overlap_end;
+			right.map_vaddr  = overlap_end;
+			right.map_size   = right.size;
+			m_mappings.emplace_hint(next, right.map_vaddr, right);
+			IncHostRef(right.host_vaddr, right.host_size);
+		}
+		it = next;
+	}
+}
+
+bool PhysicalMemory::Find(uint64_t phys_addr, bool next, AllocatedBlock* out) {
+	EXIT_IF(out == nullptr);
+
+	Common::LockGuard lock(m_mutex);
+
+	auto following = m_physical.upper_bound(phys_addr);
+	if (following != m_physical.begin()) {
+		const auto& block = std::prev(following)->second;
+		if (phys_addr < block.start_addr + block.size) {
+			*out = block;
+			return true;
+		}
+	}
+
+	if (next && following != m_physical.end()) {
+		*out = following->second;
+		return true;
+	}
+
+	return false;
+}
+
+std::vector<PhysicalMemory::AllocatedBlock> PhysicalMemory::FindMappings(uint64_t phys_addr,
+                                                                         size_t   len) {
+	Common::LockGuard lock(m_mutex);
+
+	std::vector<AllocatedBlock> mappings;
+	for (const auto& [vaddr_key, m]: m_mappings) {
+		(void)vaddr_key;
+		if (!VirtualRangesOverlap(phys_addr, len, m.start_addr, m.size)) {
+			continue;
+		}
+
+		const uint64_t overlap_start = std::max<uint64_t>(phys_addr, m.start_addr);
+		const uint64_t overlap_end   = std::min<uint64_t>(phys_addr + len, m.start_addr + m.size);
+		AllocatedBlock part          = m;
+		part.start_addr              = overlap_start;
+		part.size                    = overlap_end - overlap_start;
+		part.map_vaddr += overlap_start - m.start_addr;
+		part.map_size = part.size;
+		mappings.push_back(part);
+	}
+
+	return mappings;
+}
+
+bool PhysicalMemory::VirtualToPhysical(uint64_t vaddr, uint64_t* phys_addr) {
+	Common::LockGuard lock(m_mutex);
+	auto              it = m_mappings.upper_bound(vaddr);
+	if (it == m_mappings.begin()) {
+		return false;
+	}
+	--it;
+	const auto& b = it->second;
+	if (vaddr >= b.map_vaddr && vaddr < b.map_vaddr + b.map_size) {
+		*phys_addr = b.start_addr + (vaddr - b.map_vaddr);
+		return true;
+	}
+	return false;
+}
+
+bool PhysicalMemory::Find(uint64_t vaddr, uint64_t* base_addr, size_t* len, int* prot,
+                          VirtualMemory::Mode* mode, GpuAccessMode* gpu_mode) {
+	Common::LockGuard lock(m_mutex);
+
+	auto it = m_mappings.upper_bound(vaddr);
+	if (it == m_mappings.begin()) {
+		return false;
+	}
+	--it;
+	const auto& b = it->second;
+	if (vaddr >= b.map_vaddr && vaddr < b.map_vaddr + b.map_size) {
+		if (base_addr != nullptr) {
+			*base_addr = b.map_vaddr;
+		}
+		if (len != nullptr) {
+			*len = b.map_size;
+		}
+		if (prot != nullptr) {
+			*prot = b.prot;
+		}
+		if (mode != nullptr) {
+			*mode = b.mode;
+		}
+		if (gpu_mode != nullptr) {
+			*gpu_mode = b.gpu_mode;
+		}
+		return true;
+	}
+	return false;
+}
+
+void PhysicalMemory::SetVirtualRangeName(uint64_t vaddr, uint64_t len, const char* name) {
+	Common::LockGuard lock(m_mutex);
+	if (len == 0 || UINT64_MAX - vaddr < len) {
+		return;
+	}
+
+	const auto end = vaddr + len;
+	auto       it  = m_mappings.upper_bound(vaddr);
+	if (it != m_mappings.begin()) {
+		auto prev = std::prev(it);
+		if (prev->second.map_vaddr + prev->second.map_size > vaddr) {
+			it = prev;
+		}
+	}
+	for (; it != m_mappings.end() && it->second.map_vaddr < end; ++it) {
+		CopyVirtualRangeName(it->second.name, name);
+	}
+}
+
+bool FlexibleMemory::Map(uint64_t vaddr, size_t len, int prot, VirtualMemory::Mode mode,
+                         GpuAccessMode gpu_mode, const char* name) {
+	Common::LockGuard lock(m_mutex);
+
+	const auto available = (Size() >= m_allocated_total ? Size() - m_allocated_total : 0);
+	if (len == 0 || len > available) {
+		LOGF_COLOR(Log::Color::Red,
+		           "\t flexible memory exhausted: configured = 0x%016" PRIx64
+		           ", allocated = 0x%016" PRIx64 ", available = 0x%016" PRIx64
+		           ", requested = 0x%016" PRIx64 "\n",
+		           Size(), m_allocated_total, available, static_cast<uint64_t>(len));
+		return false;
+	}
+
+	std::vector<AllocatedBlock> blocks;
+	auto                        current   = vaddr;
+	auto                        remaining = static_cast<uint64_t>(len);
+	for (const auto& [backing_offset, free_size]: m_free) {
+		if (remaining == 0) {
+			break;
+		}
+		const auto     chunk = std::min(remaining, free_size);
+		AllocatedBlock block {};
+		block.map_vaddr      = current;
+		block.map_size       = chunk;
+		block.backing_offset = backing_offset;
+		block.host_vaddr     = vaddr;
+		block.host_size      = len;
+		block.prot           = prot;
+		block.mode           = mode;
+		block.gpu_mode       = gpu_mode;
+		CopyVirtualRangeName(block.name, name);
+		blocks.push_back(block);
+		current += chunk;
+		remaining -= chunk;
+	}
+	if (remaining != 0) {
+		return false;
+	}
+
+	std::vector<AllocatedBlock> mapped;
+	for (const auto& block: blocks) {
+		if (!g_guest_address_space->ZeroBacking(block.backing_offset, block.map_size)) {
+			for (auto it = mapped.rbegin(); it != mapped.rend(); ++it) {
+				EXIT_IF(!g_guest_address_space->UnmapBacking(it->map_vaddr, it->map_size));
+			}
+			return false;
+		}
+		if (!g_guest_address_space->MapBacking(block.map_vaddr, block.map_size,
+		                                       block.backing_offset, block.mode)) {
+			for (auto it = mapped.rbegin(); it != mapped.rend(); ++it) {
+				EXIT_IF(!g_guest_address_space->UnmapBacking(it->map_vaddr, it->map_size));
+			}
+			return false;
+		}
+		mapped.push_back(block);
+	}
+
+	for (const auto& block: blocks) {
+		auto next = m_free.upper_bound(block.backing_offset);
+		EXIT_IF(next == m_free.begin());
+		auto range = std::prev(next);
+		EXIT_IF(block.backing_offset < range->first ||
+		        block.map_size > range->first + range->second - block.backing_offset);
+		ConsumeFreeRange(range, block.backing_offset, block.map_size);
+		m_allocated.push_back(block);
+	}
+	std::sort(m_allocated.begin(), m_allocated.end(),
+	          [](const auto& left, const auto& right) { return left.map_vaddr < right.map_vaddr; });
+	m_allocated_total += len;
+
+	return true;
+}
+
+bool FlexibleMemory::Unmap(uint64_t vaddr, uint64_t size, GpuAccessMode* gpu_mode,
+                           uint64_t* host_vaddr_to_release) {
+	EXIT_IF(gpu_mode == nullptr);
+
+	Common::LockGuard lock(m_mutex);
+
+	if (host_vaddr_to_release != nullptr) {
+		*host_vaddr_to_release = 0;
+	}
+	if (size == 0 || UINT64_MAX - vaddr < size) {
+		return false;
+	}
+
+	const auto end     = vaddr + size;
+	auto       current = vaddr;
+	bool       found   = false;
+	for (const auto& block: m_allocated) {
+		if (block.map_vaddr + block.map_size <= current) {
+			continue;
+		}
+		if (block.map_vaddr > current || block.map_vaddr >= end) {
+			break;
+		}
+		if (!found) {
+			*gpu_mode = block.gpu_mode;
+			found     = true;
+		}
+		current = std::min(end, block.map_vaddr + block.map_size);
+		if (current == end) {
+			break;
+		}
+	}
+	if (!found || current != end || !g_guest_address_space->UnmapBacking(vaddr, size)) {
+		return false;
+	}
+
+	std::vector<AllocatedBlock> remaining;
+	remaining.reserve(m_allocated.size() + 1);
+	uint64_t removed = 0;
+	for (const auto& block: m_allocated) {
+		const auto block_end = block.map_vaddr + block.map_size;
+		if (!VirtualRangesOverlap(vaddr, size, block.map_vaddr, block.map_size)) {
+			remaining.push_back(block);
+			continue;
+		}
+		const auto overlap_start = std::max(vaddr, block.map_vaddr);
+		const auto overlap_end   = std::min(end, block_end);
+		const auto overlap_size  = overlap_end - overlap_start;
+		AddFreeRange(block.backing_offset + overlap_start - block.map_vaddr, overlap_size);
+		removed += overlap_size;
+
+		if (block.map_vaddr < overlap_start) {
+			auto left     = block;
+			left.map_size = overlap_start - block.map_vaddr;
+			remaining.push_back(left);
+		}
+		if (overlap_end < block_end) {
+			auto right           = block;
+			right.map_vaddr      = overlap_end;
+			right.map_size       = block_end - overlap_end;
+			right.backing_offset = block.backing_offset + overlap_end - block.map_vaddr;
+			remaining.push_back(right);
+		}
+	}
+	EXIT_IF(removed != size || removed > m_allocated_total);
+	m_allocated = std::move(remaining);
+	m_allocated_total -= removed;
+	return true;
+}
+
+void FlexibleMemory::ConsumeFreeRange(std::map<uint64_t, uint64_t>::iterator range, uint64_t start,
+                                      uint64_t size) {
+	const auto range_start = range->first;
+	const auto range_end   = range->first + range->second;
+	m_free.erase(range);
+	if (range_start < start) {
+		m_free.emplace(range_start, start - range_start);
+	}
+	if (start + size < range_end) {
+		m_free.emplace(start + size, range_end - start - size);
+	}
+}
+
+void FlexibleMemory::AddFreeRange(uint64_t start, uint64_t size) {
+	auto end  = start + size;
+	auto next = m_free.lower_bound(start);
+	if (next != m_free.begin()) {
+		auto previous = std::prev(next);
+		if (previous->first + previous->second >= start) {
+			start = previous->first;
+			end   = std::max(end, previous->first + previous->second);
+			next  = m_free.erase(previous);
+		}
+	}
+	while (next != m_free.end() && next->first <= end) {
+		end  = std::max(end, next->first + next->second);
+		next = m_free.erase(next);
+	}
+	m_free.emplace(start, end - start);
+}
+
+bool FlexibleMemory::Snapshot(uint64_t vaddr, uint64_t size, std::vector<AllocatedBlock>* blocks) {
+	EXIT_IF(blocks == nullptr);
+	Common::LockGuard lock(m_mutex);
+	blocks->clear();
+	if (size == 0 || UINT64_MAX - vaddr < size) {
+		return false;
+	}
+
+	const auto end     = vaddr + size;
+	auto       current = vaddr;
+	for (const auto& block: m_allocated) {
+		const auto block_end = block.map_vaddr + block.map_size;
+		if (block_end <= current) {
+			continue;
+		}
+		if (block.map_vaddr > current || block.map_vaddr >= end) {
+			break;
+		}
+		const auto part_end = std::min(end, block_end);
+		auto       part     = block;
+		part.map_vaddr      = current;
+		part.map_size       = part_end - current;
+		part.backing_offset += current - block.map_vaddr;
+		blocks->push_back(part);
+		current = part_end;
+		if (current == end) {
+			return true;
+		}
+	}
+	blocks->clear();
+	return false;
+}
+
+bool FlexibleMemory::Restore(const std::vector<AllocatedBlock>& blocks) {
+	Common::LockGuard lock(m_mutex);
+	if (blocks.empty()) {
+		return false;
+	}
+
+	for (const auto& block: blocks) {
+		auto next = m_free.upper_bound(block.backing_offset);
+		if (next == m_free.begin()) {
+			return false;
+		}
+		const auto range = std::prev(next);
+		if (block.backing_offset < range->first ||
+		    block.map_size > range->first + range->second - block.backing_offset) {
+			return false;
+		}
+	}
+
+	std::vector<AllocatedBlock> mapped;
+	for (const auto& block: blocks) {
+		if (!g_guest_address_space->MapBacking(block.map_vaddr, block.map_size,
+		                                       block.backing_offset, block.mode)) {
+			for (auto it = mapped.rbegin(); it != mapped.rend(); ++it) {
+				EXIT_IF(!g_guest_address_space->UnmapBacking(it->map_vaddr, it->map_size));
+			}
+			return false;
+		}
+		mapped.push_back(block);
+	}
+
+	for (const auto& block: blocks) {
+		auto next = m_free.upper_bound(block.backing_offset);
+		EXIT_IF(next == m_free.begin());
+		auto range = std::prev(next);
+		ConsumeFreeRange(range, block.backing_offset, block.map_size);
+		m_allocated.push_back(block);
+		m_allocated_total += block.map_size;
+	}
+	std::sort(m_allocated.begin(), m_allocated.end(),
+	          [](const auto& left, const auto& right) { return left.map_vaddr < right.map_vaddr; });
+	return true;
+}
+
+void FlexibleMemory::Protect(uint64_t vaddr, uint64_t size, int prot, VirtualMemory::Mode mode,
+                             GpuAccessMode gpu_mode) {
+	Common::LockGuard lock(m_mutex);
+	if (size == 0 || UINT64_MAX - vaddr < size) {
+		return;
+	}
+
+	const auto                  end = vaddr + size;
+	std::vector<AllocatedBlock> updated;
+	updated.reserve(m_allocated.size() + 2);
+	for (const auto& block: m_allocated) {
+		const auto block_end = block.map_vaddr + block.map_size;
+		if (!VirtualRangesOverlap(vaddr, size, block.map_vaddr, block.map_size)) {
+			updated.push_back(block);
+			continue;
+		}
+		const auto overlap_start = std::max(vaddr, block.map_vaddr);
+		const auto overlap_end   = std::min(end, block_end);
+		if (block.map_vaddr < overlap_start) {
+			auto left     = block;
+			left.map_size = overlap_start - block.map_vaddr;
+			updated.push_back(left);
+		}
+		auto middle           = block;
+		middle.map_vaddr      = overlap_start;
+		middle.map_size       = overlap_end - overlap_start;
+		middle.backing_offset = block.backing_offset + overlap_start - block.map_vaddr;
+		middle.prot           = prot;
+		middle.mode           = mode;
+		middle.gpu_mode       = gpu_mode;
+		updated.push_back(middle);
+		if (overlap_end < block_end) {
+			auto right           = block;
+			right.map_vaddr      = overlap_end;
+			right.map_size       = block_end - overlap_end;
+			right.backing_offset = block.backing_offset + overlap_end - block.map_vaddr;
+			updated.push_back(right);
+		}
+	}
+	m_allocated = std::move(updated);
+}
+
+bool FlexibleMemory::Find(uint64_t vaddr, uint64_t* base_addr, size_t* len, int* prot,
+                          VirtualMemory::Mode* mode, GpuAccessMode* gpu_mode) {
+	Common::LockGuard lock(m_mutex);
+
+	return std::any_of(m_allocated.begin(), m_allocated.end(),
+	                   [vaddr, base_addr, len, prot, mode, gpu_mode](auto& b) {
+		                   if (vaddr >= b.map_vaddr && vaddr < b.map_vaddr + b.map_size) {
+			                   if (base_addr != nullptr) {
+				                   *base_addr = b.map_vaddr;
+			                   }
+			                   if (len != nullptr) {
+				                   *len = b.map_size;
+			                   }
+			                   if (prot != nullptr) {
+				                   *prot = b.prot;
+			                   }
+			                   if (mode != nullptr) {
+				                   *mode = b.mode;
+			                   }
+			                   if (gpu_mode != nullptr) {
+				                   *gpu_mode = b.gpu_mode;
+			                   }
+
+			                   return true;
+		                   }
+		                   return false;
+	                   });
+}
+
+void FlexibleMemory::SetVirtualRangeName(uint64_t vaddr, uint64_t len, const char* name) {
+	Common::LockGuard lock(m_mutex);
+
+	for (auto& b: m_allocated) {
+		if (VirtualRangesOverlap(vaddr, len, b.map_vaddr, b.map_size)) {
+			CopyVirtualRangeName(b.name, name);
+		}
+	}
+}
+
+uint64_t FlexibleMemory::Available() {
+	Common::LockGuard lock(m_mutex);
+
+	return (Size() >= m_allocated_total ? Size() - m_allocated_total : 0);
+}
+
+void PooledMemory::AddFreeUnlocked(uint64_t start, uint64_t size) {
+	if (size == 0) {
+		return;
+	}
+
+	m_free.push_back({start, size});
+	std::sort(m_free.begin(), m_free.end(),
+	          [](const auto& left, const auto& right) { return left.start < right.start; });
+
+	std::vector<PhysicalRange> merged;
+	for (const auto& range: m_free) {
+		if (!merged.empty() && range.start <= merged.back().start + merged.back().size) {
+			const auto end =
+			    std::max(merged.back().start + merged.back().size, range.start + range.size);
+			merged.back().size = end - merged.back().start;
+		} else {
+			merged.push_back(range);
+		}
+	}
+	m_free = std::move(merged);
+}
+
+void PooledMemory::Expand(uint64_t phys_addr, uint64_t size) {
+	Common::LockGuard lock(m_mutex);
+	m_expansions.push_back({phys_addr, size});
+	AddFreeUnlocked(phys_addr, size);
+}
+
+bool PooledMemory::ReleaseExpansion(uint64_t phys_addr, uint64_t size) {
+	Common::LockGuard lock(m_mutex);
+	const auto        expansion = std::find_if(m_expansions.begin(), m_expansions.end(),
+	                                           [phys_addr, size](const auto& range) {
+		                                    return range.start == phys_addr && range.size == size;
+	                                           });
+	if (expansion == m_expansions.end()) {
+		return false;
+	}
+	if (std::any_of(m_mappings.begin(), m_mappings.end(), [phys_addr, size](const auto& mapping) {
+		    return VirtualRangesOverlap(phys_addr, size, mapping.phys_addr, mapping.size);
+	    })) {
+		return false;
+	}
+
+	const auto end = phys_addr + size;
+	const auto free_range =
+	    std::find_if(m_free.begin(), m_free.end(), [phys_addr, end](const auto& r) {
+		    return phys_addr >= r.start && end <= r.start + r.size;
+	    });
+	if (free_range == m_free.end()) {
+		return false;
+	}
+
+	const auto old        = *free_range;
+	const auto old_end    = old.start + old.size;
+	const auto left_size  = phys_addr - old.start;
+	const auto right_size = old_end - end;
+	m_free.erase(free_range);
+	if (left_size != 0) {
+		m_free.push_back({old.start, left_size});
+	}
+	if (right_size != 0) {
+		m_free.push_back({end, right_size});
+	}
+	std::sort(m_free.begin(), m_free.end(),
+	          [](const auto& left, const auto& right) { return left.start < right.start; });
+	m_expansions.erase(expansion);
+	return true;
+}
+
+bool PooledMemory::Allocate(uint64_t vaddr, uint64_t size, GpuAccessMode gpu_mode,
+                            std::vector<Mapping>* mappings) {
+	EXIT_IF(mappings == nullptr);
+	mappings->clear();
+	if (vaddr == 0 || size == 0 || UINT64_MAX - vaddr < size) {
+		return false;
+	}
+
+	Common::LockGuard lock(m_mutex);
+	auto              free      = m_free;
+	auto              current   = vaddr;
+	auto              remaining = size;
+	for (auto& range: free) {
+		if (remaining == 0 || range.size == 0) {
+			continue;
+		}
+		const auto part_size = std::min(range.size, remaining);
+		mappings->push_back({current, part_size, range.start, gpu_mode});
+		range.start += part_size;
+		range.size -= part_size;
+		current += part_size;
+		remaining -= part_size;
+	}
+	if (remaining != 0) {
+		mappings->clear();
+		return false;
+	}
+
+	free.erase(
+	    std::remove_if(free.begin(), free.end(), [](const auto& range) { return range.size == 0; }),
+	    free.end());
+	m_free = std::move(free);
+	m_mappings.insert(m_mappings.end(), mappings->begin(), mappings->end());
+	return true;
+}
+
+bool PooledMemory::QueryUnlocked(uint64_t vaddr, uint64_t size,
+                                 std::vector<Mapping>* mappings) const {
+	EXIT_IF(mappings == nullptr);
+	mappings->clear();
+	if (vaddr == 0 || size == 0 || UINT64_MAX - vaddr < size) {
+		return false;
+	}
+
+	const auto end     = vaddr + size;
+	auto       current = vaddr;
+	while (current < end) {
+		const auto it =
+		    std::find_if(m_mappings.begin(), m_mappings.end(), [current](const auto& m) {
+			    return current >= m.vaddr && current < m.vaddr + m.size;
+		    });
+		if (it == m_mappings.end()) {
+			mappings->clear();
+			return false;
+		}
+		const auto part_size = std::min(end, it->vaddr + it->size) - current;
+		mappings->push_back(
+		    {current, part_size, it->phys_addr + (current - it->vaddr), it->gpu_mode});
+		current += part_size;
+	}
+	return true;
+}
+
+bool PooledMemory::Query(uint64_t vaddr, uint64_t size, std::vector<Mapping>* mappings) {
+	Common::LockGuard lock(m_mutex);
+	return QueryUnlocked(vaddr, size, mappings);
+}
+
+bool PooledMemory::Release(uint64_t vaddr, uint64_t size, GpuAccessMode* gpu_mode) {
+	EXIT_IF(gpu_mode == nullptr);
+
+	Common::LockGuard    lock(m_mutex);
+	std::vector<Mapping> released;
+	if (!QueryUnlocked(vaddr, size, &released)) {
+		return false;
+	}
+
+	*gpu_mode                = released.front().gpu_mode;
+	const auto           end = vaddr + size;
+	std::vector<Mapping> kept;
+	for (const auto& mapping: m_mappings) {
+		const auto mapping_end = mapping.vaddr + mapping.size;
+		const auto cut_start   = std::max(vaddr, mapping.vaddr);
+		const auto cut_end     = std::min(end, mapping_end);
+		if (cut_start >= cut_end) {
+			kept.push_back(mapping);
+			continue;
+		}
+		if (mapping.vaddr < cut_start) {
+			auto left = mapping;
+			left.size = cut_start - mapping.vaddr;
+			kept.push_back(left);
+		}
+		if (cut_end < mapping_end) {
+			auto right      = mapping;
+			right.vaddr     = cut_end;
+			right.size      = mapping_end - cut_end;
+			right.phys_addr = mapping.phys_addr + (cut_end - mapping.vaddr);
+			kept.push_back(right);
+		}
+	}
+	m_mappings = std::move(kept);
+	for (const auto& mapping: released) {
+		AddFreeUnlocked(mapping.phys_addr, mapping.size);
+	}
+	return true;
+}
+
+uint64_t PooledMemory::Available() {
+	Common::LockGuard lock(m_mutex);
+	uint64_t          available = 0;
+	for (const auto& range: m_free) {
+		available += range.size;
+	}
+	return available;
+}
+
+std::vector<PooledMemory::Mapping> PooledMemory::GetMappings() {
+	Common::LockGuard lock(m_mutex);
+	return m_mappings;
+}
+
+static bool UnmapPooledBackingTransactional(const std::vector<PooledMemory::Mapping>& mappings,
+                                            VirtualMemory::Mode                       mode) {
+	std::vector<PooledMemory::Mapping> removed;
+	for (const auto& mapping: mappings) {
+		if (!g_guest_address_space->UnmapBacking(mapping.vaddr, mapping.size)) {
+			for (auto it = removed.rbegin(); it != removed.rend(); ++it) {
+				auto       failure_reason = GuestBackingStore::FailureReason::None;
+				const bool restored       = g_guest_address_space->MapBacking(
+				    it->vaddr, it->size, it->phys_addr, mode, &failure_reason);
+				if (!restored) {
+					EXIT("pooled-memory unmap rollback failed: %s\n",
+					     GuestBackingStore::GetFailureReasonName(failure_reason));
+				}
+			}
+			return false;
+		}
+		removed.push_back(mapping);
+	}
+	return true;
+}
+
+// The ABI entry points and batch operations hold g_memory_operation_mutex.
+static int MapFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags,
+                             const char* name) {
+	EXIT_NOT_IMPLEMENTED(addr_in_out == nullptr);
+	ReplaceGapScope replace_gap_scope; // KYTY_FIX_REPLACE_GAP
+
+	constexpr size_t   PAGE_SIZE                = 0x4000;
+	constexpr size_t   MAXIMUM_NAME_SIZE        = 32;
+	constexpr uint64_t DEFAULT_PS5_BASE         = 0x200000000;
+	constexpr uint32_t GUEST_MAP_FIXED          = 0x10;
+	constexpr uint32_t GUEST_MAP_NO_OVERWRITE   = 0x80;
+	constexpr uint32_t GUEST_MAP_DMEM_COMPAT    = 0x400;
+	constexpr uint32_t GUEST_MAP_UNKNOWN_8000   = 0x8000;
+	constexpr uint32_t GUEST_MAP_NO_COALESCE    = 0x400000;
+	constexpr uint32_t GUEST_MAP_ALIGNMENT_MASK = 0xff000000;
+	constexpr uint32_t SUPPORTED_MAP_BITS       = GUEST_MAP_FIXED | GUEST_MAP_NO_OVERWRITE |
+	                                              GUEST_MAP_DMEM_COMPAT | GUEST_MAP_UNKNOWN_8000 |
+	                                              GUEST_MAP_NO_COALESCE | GUEST_MAP_ALIGNMENT_MASK;
+
+	if (len == 0 || (len & (PAGE_SIZE - 1)) != 0) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	if (len > g_flexible_memory->Available()) {
+		return KERNEL_ERROR_ENOMEM;
+	}
+
+	if (name == nullptr) {
+		return KERNEL_ERROR_EFAULT;
+	}
+
+	if (std::strlen(name) >= MAXIMUM_NAME_SIZE) {
+		return KERNEL_ERROR_ENAMETOOLONG;
+	}
+
+	const auto map_flags       = static_cast<uint32_t>(flags);
+	const auto alignment_shift = (map_flags & GUEST_MAP_ALIGNMENT_MASK) >> 24u;
+	if ((map_flags & ~SUPPORTED_MAP_BITS) != 0 ||
+	    (alignment_shift != 0 && (alignment_shift < 14 || alignment_shift > 31))) {
+		LOGF_COLOR(Log::Color::Red, "\t unsupported flags = 0x%08" PRIx32 "\n", map_flags);
+		return KERNEL_ERROR_EINVAL;
+	}
+	const uint64_t map_alignment =
+	    alignment_shift != 0 ? uint64_t {1} << alignment_shift : PAGE_SIZE;
+
+	VirtualMemory::Mode mode     = VirtualMemory::Mode::NoAccess;
+	GpuAccessMode       gpu_mode = GpuAccessMode::NoAccess;
+
+	if (!DecodeMemoryProtection(prot, &mode, &gpu_mode)) {
+		EXIT("unknown prot: %d\n", prot);
+	}
+
+	auto     in_addr         = reinterpret_cast<uint64_t>(*addr_in_out);
+	uint64_t out_addr        = 0;
+	bool     reserved_target = false;
+
+	if ((flags & GUEST_MAP_FIXED) != 0) {
+		if (in_addr == 0 || (in_addr & (PAGE_SIZE - 1)) != 0 ||
+		    (in_addr & (map_alignment - 1u)) != 0) {
+			return KERNEL_ERROR_EINVAL;
+		}
+		if ((flags & GUEST_MAP_NO_OVERWRITE) != 0 && g_virtual_ranges->HasOverlap(in_addr, len)) {
+			return KERNEL_ERROR_ENOMEM;
+		}
+		std::vector<VirtualRanges::Range> reserved_ranges;
+		if (g_virtual_ranges->QuerySpan(in_addr, len, &reserved_ranges) &&
+		    std::all_of(reserved_ranges.begin(), reserved_ranges.end(), [](const auto& range) {
+			    return range.type == VirtualRangeType::Reserved;
+		    })) {
+			UnmapGpuRange(in_addr, len, UnmapCaller::MapOther);
+			reserved_target = true;
+			out_addr        = in_addr;
+		}
+		if (!reserved_target) TraceReplaceLive("flexible", in_addr, len, -1); // KYTY_TRACE_REPLACE_LIVE
+		if (!reserved_target && ReplaceFixedRangeWithReserved(in_addr, len)) {
+			reserved_target = true;
+			out_addr        = in_addr;
+		}
+	} else {
+		const auto search_addr = (in_addr != 0 ? in_addr : DEFAULT_PS5_BASE);
+		out_addr               = FindGuestFreeRange(search_addr, len, map_alignment);
+		if (out_addr != 0) {
+			UnmapGpuRange(out_addr, len, UnmapCaller::MapOther);
+		}
+	}
+
+	*addr_in_out = reinterpret_cast<void*>(out_addr);
+
+	if (out_addr == 0) {
+		return KERNEL_ERROR_ENOMEM;
+	}
+
+	if (!g_flexible_memory->Map(out_addr, len, prot, mode, gpu_mode, name)) {
+		LOGF_COLOR(Log::Color::Red, "\t [Fail]\n");
+		return KERNEL_ERROR_ENOMEM;
+	}
+
+	const bool published = reserved_target
+	                           ? g_virtual_ranges->ReplaceSpan(
+	                                 out_addr, len, VirtualRangeType::Reserved, 0, prot, 0,
+	                                 VirtualRangeType::Flexible, name,
+	                                 (map_flags & GUEST_MAP_NO_COALESCE) != 0)
+	                           : g_virtual_ranges->Add(out_addr, len, 0, prot, 0,
+	                                                   VirtualRangeType::Flexible, name,
+	                                                   (map_flags & GUEST_MAP_NO_COALESCE) != 0);
+	if (!published) {
+		GpuAccessMode rollback_gpu_mode = GpuAccessMode::NoAccess;
+		EXIT_IF(!g_flexible_memory->Unmap(out_addr, len, &rollback_gpu_mode));
+		return KERNEL_ERROR_EBUSY;
+	}
+
+	LOGF("\t in_addr  = 0x%016" PRIx64 "\n"
+	     "\t out_addr = 0x%016" PRIx64 "\n"
+	     "\t size     = %" PRIu64 "\n"
+	     "\t mode     = %s\n"
+	     "\t flags    = 0x%08" PRIx32 "\n"
+	     "\t name     = %s\n"
+	     "\t gpu_mode = %s\n",
+	     in_addr, out_addr, len, magic_enum::enum_name(mode), static_cast<uint32_t>(flags), name,
+	     magic_enum::enum_name(gpu_mode));
+
+	MapGpuRange(out_addr, len);
+
+	if (g_alloc_callback != nullptr) {
+		g_alloc_callback(out_addr, len);
+	}
+
+	return OK;
+}
+
+int32_t KYTY_SYSV_ABI KernelMapNamedFlexibleMemory(void** addr_in_out, size_t len, int prot,
+                                                   int flags, const char* name) {
+	PRINT_NAME();
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	return MapFlexibleMemory(addr_in_out, len, prot, flags, name);
+}
+
+int KYTY_SYSV_ABI KernelMapFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags) {
+	PRINT_NAME();
+	Common::StartupTrace::Scope trace_scope(Common::StartupTrace::Counter::MemMap, len);
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	return MapFlexibleMemory(addr_in_out, len, prot, flags, "");
+}
+
+int KYTY_SYSV_ABI KernelSetPrtAperture(int index, void* addr, size_t len) {
+	PRINT_NAME();
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	const auto address = reinterpret_cast<uint64_t>(addr);
+
+	LOGF("\t index = %d\n"
+	     "\t addr  = 0x%016" PRIx64 "\n"
+	     "\t len   = 0x%016" PRIx64 "\n",
+	     index, address, static_cast<uint64_t>(len));
+
+	if (index < 0 || index > PRT_APERTURE_MAX_INDEX) {
+		return KERNEL_ERROR_EINVAL;
+	}
+
+	if (len != 0 && (address == 0 || (address & (PRT_PAGE_SIZE - 1u)) != 0 ||
+	                 (len & (PRT_PAGE_SIZE - 1u)) != 0 || address < PRT_APERTURE_START ||
+	                 len > PRT_APERTURE_END - address)) {
+		return KERNEL_ERROR_EINVAL;
+	}
+
+	PrtAperture old {};
+	{
+		Common::LockGuard lock(g_prt_aperture_mutex);
+		old = g_prt_apertures[static_cast<size_t>(index)];
+	}
+	if (old.size != 0) {
+		UnmapGpuRange(old.address, old.size);
+	}
+	{
+		Common::LockGuard lock(g_prt_aperture_mutex);
+		g_prt_apertures[static_cast<size_t>(index)] =
+		    len == 0 ? PrtAperture {} : PrtAperture {address, static_cast<uint64_t>(len)};
+	}
+	if (len != 0) {
+		MapGpuRange(address, len);
+	}
+
+	LOGF_COLOR(Log::Color::Green, "\t[Ok]\n");
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI KernelGetPrtAperture(int index, void** addr, size_t* len) {
+	PRINT_NAME();
+
+	LOGF("\t index = %d\n"
+	     "\t addr  = %p\n"
+	     "\t len   = %p\n",
+	     index, static_cast<void*>(addr), static_cast<void*>(len));
+
+	if (index < 0 || index > PRT_APERTURE_MAX_INDEX) {
+		return KERNEL_ERROR_EINVAL;
+	}
+
+	if (addr == nullptr || len == nullptr) {
+		return KERNEL_ERROR_EFAULT;
+	}
+
+	PrtAperture aperture {};
+	{
+		Common::LockGuard lock(g_prt_aperture_mutex);
+		aperture = g_prt_apertures[static_cast<size_t>(index)];
+	}
+
+	*addr = reinterpret_cast<void*>(aperture.address);
+	*len  = static_cast<size_t>(aperture.size);
+
+	LOGF_COLOR(Log::Color::Green,
+	           "\t *addr = 0x%016" PRIx64 "\n"
+	           "\t *len  = 0x%016" PRIx64 "\n"
+	           "\t[Ok]\n",
+	           aperture.address, aperture.size);
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI KernelSetVirtualRangeName(const void* addr, uint64_t len, const char* name) {
+	PRINT_NAME();
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	auto vaddr = reinterpret_cast<uint64_t>(addr);
+
+	LOGF("\t addr = 0x%016" PRIx64 "\n"
+	     "\t len  = 0x%016" PRIx64 "\n"
+	     "\t name = %s\n",
+	     vaddr, len, name != nullptr ? name : "(null)");
+
+	if (name == nullptr) {
+		return KERNEL_ERROR_EFAULT;
+	}
+
+	if (std::strlen(name) >= KERNEL_MAXIMUM_NAME_LENGTH) {
+		return KERNEL_ERROR_ENAMETOOLONG;
+	}
+
+	g_physical_memory->SetVirtualRangeName(vaddr, len, name);
+	g_flexible_memory->SetVirtualRangeName(vaddr, len, name);
+	g_virtual_ranges->Rename(vaddr, len, name);
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI KernelClearVirtualRangeName(const void* addr, uint64_t len) {
+	PRINT_NAME();
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	auto vaddr = reinterpret_cast<uint64_t>(addr);
+
+	LOGF("\t addr = 0x%016" PRIx64 "\n"
+	     "\t len  = 0x%016" PRIx64 "\n",
+	     vaddr, len);
+
+	g_physical_memory->SetVirtualRangeName(vaddr, len, "");
+	g_flexible_memory->SetVirtualRangeName(vaddr, len, "");
+	g_virtual_ranges->Rename(vaddr, len, "");
+
+	return OK;
+}
+
+static bool FreeGuestMemoryOwner(uint64_t vaddr, uint64_t size) {
+	return g_guest_address_space->ReleaseCommitted(vaddr, size) &&
+	       g_virtual_ranges->Remove(vaddr, size);
+}
+
+static int UnmapMemoryOwner(const VirtualRanges::Range& range, uint64_t vaddr, size_t len) {
+	if (IsReservedRangeType(range.type)) {
+		if (!g_guest_address_space->ReleaseFree(vaddr, len)) {
+			return KERNEL_ERROR_EACCES;
+		}
+		g_virtual_ranges->Remove(vaddr, len);
+		return OK;
+	}
+	if (range.type == VirtualRangeType::Code || range.type == VirtualRangeType::Runtime) {
+		return FreeGuestMemoryOwner(vaddr, len) ? OK : KERNEL_ERROR_EACCES;
+	}
+
+	GpuAccessMode gpu_mode       = GpuAccessMode::NoAccess;
+	bool          owner_unmapped = false;
+	if (range.type == VirtualRangeType::Pooled) {
+		std::vector<PooledMemory::Mapping> mappings;
+		if (g_pooled_memory->Query(vaddr, len, &mappings)) {
+			VirtualMemory::Mode mode        = VirtualMemory::Mode::NoAccess;
+			GpuAccessMode       decoded_gpu = GpuAccessMode::NoAccess;
+			owner_unmapped = DecodeMemoryProtection(range.protection, &mode, &decoded_gpu) &&
+			                 UnmapPooledBackingTransactional(mappings, mode);
+			if (owner_unmapped && !g_pooled_memory->Release(vaddr, len, &gpu_mode)) {
+				EXIT("failed to release unmapped pooled-memory range\n");
+			}
+		}
+		if (!owner_unmapped) {
+			return KERNEL_ERROR_EACCES;
+		}
+	} else if (range.type == VirtualRangeType::Direct) {
+		VirtualMemory::Mode direct_mode   = VirtualMemory::Mode::NoAccess;
+		GpuAccessMode       direct_gpu    = GpuAccessMode::NoAccess;
+		const auto          direct_offset = range.offset + vaddr - range.start;
+		if (DecodeMemoryProtection(range.protection, &direct_mode, &direct_gpu) &&
+		    g_guest_address_space->BackingContains(vaddr, len) &&
+		    g_guest_address_space->UnmapBacking(vaddr, len)) {
+			uint64_t ignored_host = 0;
+			if (g_physical_memory->Unmap(vaddr, len, &gpu_mode, &ignored_host)) {
+				owner_unmapped = true;
+			} else {
+				EXIT_IF(!g_guest_address_space->MapBacking(vaddr, len, direct_offset, direct_mode));
+			}
+		}
+	} else if (range.type == VirtualRangeType::Stack) {
+		owner_unmapped = g_guest_address_space->ReleaseCommitted(vaddr, len);
+	} else {
+		uint64_t ignored_host = 0;
+		owner_unmapped        = g_flexible_memory->Unmap(vaddr, len, &gpu_mode, &ignored_host);
+	}
+	if (!owner_unmapped) {
+		return KERNEL_ERROR_EACCES;
+	}
+
+	g_virtual_ranges->Remove(vaddr, len);
+
+	if (g_free_callback != nullptr && IsCommittedRangeType(range.type)) {
+		g_free_callback(vaddr, len);
+	}
+	if (range.type == VirtualRangeType::Pooled) {
+		MemoryPoolSubtractCommitted(len);
+	}
+
+	return OK;
+}
+
+// caller: M109 unmap tag only.
+static int UnmapMemoryRange(const VirtualRanges::Range& range, uint64_t vaddr, size_t len,
+                            UnmapCaller caller = UnmapCaller::Other) {
+	UnmapGpuRange(vaddr, len, caller);
+	const int result = UnmapMemoryOwner(range, vaddr, len);
+	if (result != OK && IsCommittedRangeType(range.type)) MapGpuRange(vaddr, len);
+	return result;
+}
+
+// The ABI entry point and batch operations hold g_memory_operation_mutex.
+static int UnmapMemory(uint64_t vaddr, size_t len) {
+	LOGF("\t start = 0x%016" PRIx64 "\n"
+	     "\t len   = 0x%016" PRIx64 "\n",
+	     vaddr, len);
+
+	if (len == 0 || UINT64_MAX - vaddr < len) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	std::vector<VirtualRanges::Range> ranges;
+	if (!g_virtual_ranges->QuerySpan(vaddr, len, &ranges)) {
+		return KERNEL_ERROR_EACCES;
+	}
+	// Per range (upstream 259a40abf): a range whose owner refuses the unmap gets its GPU mapping back.
+	for (const auto& range: ranges) {
+		const int result = UnmapMemoryRange(range, range.start, range.size, UnmapCaller::Unmap);
+		if (result != OK) return result;
+	}
+	return OK;
+}
+
+int KYTY_SYSV_ABI KernelMunmap(uint64_t vaddr, size_t len) {
+	PRINT_NAME();
+	Common::StartupTrace::Scope trace_scope(Common::StartupTrace::Counter::MemUnmap, len);
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	return UnmapMemory(vaddr, len);
+}
+
+static bool IsAmmMemoryRange(uint64_t vaddr, size_t size) {
+	constexpr uint64_t page_size = 0x4000;
+	return size != 0 && ((vaddr | size) & (page_size - 1)) == 0 &&
+	       vaddr >= kExtendedMemoryBase && vaddr < kExtendedMemoryBase + kExtendedMemorySize &&
+	       size <= kExtendedMemoryBase + kExtendedMemorySize - vaddr;
+}
+
+int UnmapAmmMemory(uint64_t vaddr, size_t size) {
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	if (!IsAmmMemoryRange(vaddr, size)) return KERNEL_ERROR_EINVAL;
+
+	const auto end = vaddr + size;
+	while (vaddr < end) {
+		VirtualRanges::Range range {};
+		// AMM unmap accepts holes, including a completely unmapped range.
+		if (!g_virtual_ranges->Query(vaddr, 1, &range) || range.start >= end) break;
+		vaddr = std::max(vaddr, range.start);
+		const auto chunk = std::min(end, range.start + range.size) - vaddr;
+		const int result = UnmapMemoryRange(range, vaddr, chunk, UnmapCaller::Unmap);
+		if (result != OK) return result;
+		vaddr += chunk;
+	}
+	return OK;
+}
+
+size_t KYTY_SYSV_ABI KernelGetDirectMemorySize() {
+	PRINT_NAME();
+
+	return PhysicalMemory::Size();
+}
+
+int KYTY_SYSV_ABI KernelAvailableDirectMemorySize(int64_t search_start, int64_t search_end,
+                                                  size_t alignment, int64_t* phys_addr_out,
+                                                  size_t* size_out) {
+	PRINT_NAME();
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	LOGF("\t search_start = 0x%016" PRIx64 "\n"
+	     "\t search_end   = 0x%016" PRIx64 "\n"
+	     "\t alignment    = 0x%016" PRIx64 "\n",
+	     search_start, search_end, static_cast<uint64_t>(alignment));
+
+	if (phys_addr_out == nullptr || size_out == nullptr) {
+		return KERNEL_ERROR_EINVAL;
+	}
+
+	*phys_addr_out = 0;
+	*size_out      = 0;
+
+	if (search_start < 0 || search_end < 0) {
+		return KERNEL_ERROR_EINVAL;
+	}
+
+	if (search_end <= search_start) {
+		LOGF_COLOR(Log::Color::Red, "\t[Fail]\n");
+		return KERNEL_ERROR_ENOMEM;
+	}
+
+	uint64_t phys_addr = 0;
+	uint64_t size      = 0;
+	if (!g_physical_memory->Available(static_cast<uint64_t>(search_start),
+	                                  static_cast<uint64_t>(search_end), alignment, &phys_addr,
+	                                  &size)) {
+		LOGF_COLOR(Log::Color::Red, "\t[Fail]\n");
+		return KERNEL_ERROR_ENOMEM;
+	}
+
+	*phys_addr_out = static_cast<int64_t>(phys_addr);
+	*size_out      = static_cast<size_t>(size);
+
+	LOGF_COLOR(Log::Color::Green,
+	           "\t phys_addr = 0x%016" PRIx64 "\n"
+	           "\t size      = 0x%016" PRIx64 "\n"
+	           "\t[Ok]\n",
+	           phys_addr, size);
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI KernelGetPageTableStats(int* cpu_total, int* cpu_available, int* gpu_total,
+                                          int* gpu_available) {
+	PRINT_NAME();
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	if (cpu_total == nullptr || cpu_available == nullptr || gpu_total == nullptr ||
+	    gpu_available == nullptr) {
+		return KERNEL_ERROR_EFAULT;
+	}
+
+	const auto cpu_used =
+	    (g_virtual_ranges != nullptr ? g_virtual_ranges->CountPageTableEntries(false) : 0);
+	const auto gpu_used =
+	    (g_virtual_ranges != nullptr ? g_virtual_ranges->CountPageTableEntries(true) : 0);
+
+	*cpu_total     = PAGE_TABLE_POOL_ENTRIES;
+	*gpu_total     = PAGE_TABLE_POOL_ENTRIES;
+	*cpu_available = PAGE_TABLE_POOL_ENTRIES -
+	                 static_cast<int>(std::min<uint64_t>(cpu_used, PAGE_TABLE_POOL_ENTRIES));
+	*gpu_available = PAGE_TABLE_POOL_ENTRIES -
+	                 static_cast<int>(std::min<uint64_t>(gpu_used, PAGE_TABLE_POOL_ENTRIES));
+
+	LOGF_COLOR(Log::Color::Green,
+	           "\t cpu_total     = %d\n"
+	           "\t cpu_available = %d\n"
+	           "\t gpu_total     = %d\n"
+	           "\t gpu_available = %d\n"
+	           "\t[Ok]\n",
+	           *cpu_total, *cpu_available, *gpu_total, *gpu_available);
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI KernelDirectMemoryQuery(int64_t offset, int flags, void* info, size_t info_size) {
+	PRINT_NAME();
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	LOGF("\t offset    = 0x%016" PRIx64 "\n"
+	     "\t flags     = 0x%08" PRIx32 "\n"
+	     "\t info_size = 0x%016" PRIx64 "\n",
+	     offset, flags, info_size);
+
+	struct QueryInfo {
+		int64_t start;
+		int64_t end;
+		int     memory_type;
+	};
+
+	if (offset < 0 || (flags != 0 && flags != 1) || info_size != sizeof(QueryInfo) ||
+	    info == nullptr) {
+		return KERNEL_ERROR_EINVAL;
+	}
+
+	auto* query_info = static_cast<QueryInfo*>(info);
+
+	PhysicalMemory::AllocatedBlock block {};
+	{
+		Common::LockGuard lock(g_physical_memory->GetMutex());
+		const auto&       blocks  = g_physical_memory->GetPhysicalBlocks();
+		auto              current = blocks.upper_bound(static_cast<uint64_t>(offset));
+		if (current != blocks.begin()) {
+			auto previous = std::prev(current);
+			if (static_cast<uint64_t>(offset) <
+			    previous->second.start_addr + previous->second.size) {
+				current = previous;
+			}
+		}
+		if (current == blocks.end() ||
+		    (flags == 0 && (static_cast<uint64_t>(offset) < current->second.start_addr ||
+		                    static_cast<uint64_t>(offset) >=
+		                        current->second.start_addr + current->second.size))) {
+			if (flags == 1 && static_cast<uint64_t>(offset) < PhysicalMemory::Size()) {
+				query_info->start       = static_cast<int64_t>(PhysicalMemory::Size());
+				query_info->end         = static_cast<int64_t>(PhysicalMemory::Size());
+				query_info->memory_type = 0;
+				LOGF_COLOR(Log::Color::Green, "\t terminal    = true\n\t[Ok]\n");
+				return OK;
+			}
+
+			LOGF_COLOR(Log::Color::Red, "\t[Fail]\n");
+			return KERNEL_ERROR_EACCES;
+		}
+
+		block        = current->second;
+		uint64_t end = block.start_addr + block.size;
+		for (auto following = std::next(current);
+		     following != blocks.end() && following->second.start_addr == end &&
+		     following->second.memory_type == block.memory_type;
+		     ++following) {
+			end += following->second.size;
+		}
+		block.size = end - block.start_addr;
+	}
+
+	query_info->start       = static_cast<int64_t>(block.start_addr);
+	query_info->end         = static_cast<int64_t>(block.start_addr + block.size);
+	query_info->memory_type = block.memory_type;
+
+	LOGF_COLOR(Log::Color::Green,
+	           "\t start       = %016" PRIx64 "\n"
+	           "\t end         = %016" PRIx64 "\n"
+	           "\t memory_type = %d\n"
+	           "\t[Ok]\n",
+	           query_info->start, query_info->end, query_info->memory_type);
+
+	return OK;
+}
+
+int AllocateDirectMemory(int64_t search_start, int64_t search_end, size_t len, size_t alignment,
+                         int memory_type, int64_t* phys_addr_out, bool automatic) {
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	LOGF("\t search_start = 0x%016" PRIx64 "\n"
+	     "\t search_end   = 0x%016" PRIx64 "\n"
+	     "\t len          = 0x%016" PRIx64 "\n"
+	     "\t alignment    = 0x%016" PRIx64 "\n"
+	     "\t memory_type  = %d\n",
+	     search_start, search_end, len, alignment, memory_type);
+
+	constexpr uint64_t PAGE_SIZE = 0x4000;
+	if (search_start < 0 || search_end <= search_start || len == 0 ||
+	    (len & (PAGE_SIZE - 1u)) != 0 || (alignment != 0 && (alignment & (PAGE_SIZE - 1u)) != 0) ||
+	    phys_addr_out == nullptr) {
+		return KERNEL_ERROR_EINVAL;
+	}
+
+	uint64_t addr = 0;
+	const auto kind = automatic ? PhysicalMemory::AllocationKind::Automatic
+	                            : PhysicalMemory::AllocationKind::Direct;
+	if (!g_physical_memory->Alloc(search_start, search_end, len, alignment, &addr, memory_type,
+	                              kind)) {
+		LOGF_COLOR(Log::Color::Red, "\t[Fail]\n");
+		return KERNEL_ERROR_EAGAIN;
+	}
+
+	*phys_addr_out = static_cast<int64_t>(addr);
+
+	LOGF_COLOR(Log::Color::Green, "\tphys_addr    = %016" PRIx64 "\n\t[Ok]\n", addr);
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI KernelAllocateDirectMemory(int64_t search_start, int64_t search_end, size_t len,
+                                             size_t alignment, int memory_type,
+                                             int64_t* phys_addr_out) {
+	PRINT_NAME();
+	return AllocateDirectMemory(search_start, search_end, len, alignment, memory_type,
+	                            phys_addr_out);
+}
+
+int KYTY_SYSV_ABI KernelAllocateMainDirectMemory(size_t len, size_t alignment, int memory_type,
+                                                 int64_t* phys_addr_out) {
+	PRINT_NAME();
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	LOGF("\t len          = 0x%016" PRIx64 "\n"
+	     "\t alignment    = 0x%016" PRIx64 "\n"
+	     "\t memory_type  = %d\n",
+	     len, alignment, memory_type);
+
+	return KernelAllocateDirectMemory(0, static_cast<int64_t>(PhysicalMemory::Size()), len,
+	                                  alignment, memory_type, phys_addr_out);
+}
+
+static int ReleaseDirectMemoryInternal(int64_t start, size_t len) {
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	if (g_pooled_memory->ReleaseExpansion(static_cast<uint64_t>(start), len)) {
+		if (!g_physical_memory->ReleasePoolExpansion(static_cast<uint64_t>(start), len)) {
+			EXIT("failed to release physical pool expansion\n");
+		}
+		return OK;
+	}
+
+	std::vector<PhysicalMemory::AllocatedBlock> allocated_span;
+	if (!g_physical_memory->GetAllocatedSpan(static_cast<uint64_t>(start), len, &allocated_span)) {
+		return KERNEL_ERROR_EACCES;
+	}
+
+	const auto mapped_aliases = g_physical_memory->FindMappings(start, len);
+	for (const auto& alias: mapped_aliases) {
+		VirtualRanges::Range range {};
+		if (!g_guest_address_space->BackingContains(alias.map_vaddr, alias.map_size) ||
+		    !g_virtual_ranges->Query(alias.map_vaddr, 0, &range) ||
+		    range.type != VirtualRangeType::Direct ||
+		    alias.map_size > range.start + range.size - alias.map_vaddr) {
+			EXIT("direct-memory alias escaped guest address-space ownership\n");
+		}
+	}
+
+	for (const auto& alias: mapped_aliases) {
+		UnmapGpuRange(alias.map_vaddr, alias.map_size);
+	}
+
+	auto restore_gpu_aliases = [&mapped_aliases]() {
+		for (const auto& alias: mapped_aliases) {
+			MapGpuRange(alias.map_vaddr, alias.map_size);
+		}
+	};
+	auto restore_owner_aliases = [](const std::vector<PhysicalMemory::AllocatedBlock>& aliases) {
+		for (auto it = aliases.rbegin(); it != aliases.rend(); ++it) {
+			EXIT_IF(!g_guest_address_space->MapBacking(it->map_vaddr, it->map_size, it->start_addr,
+			                                           it->mode));
+		}
+	};
+
+	std::vector<PhysicalMemory::AllocatedBlock> owner_unmapped;
+	for (const auto& alias: mapped_aliases) {
+		if (!g_guest_address_space->UnmapBacking(alias.map_vaddr, alias.map_size)) {
+			restore_owner_aliases(owner_unmapped);
+			restore_gpu_aliases();
+			return KERNEL_ERROR_EACCES;
+		}
+		owner_unmapped.push_back(alias);
+	}
+
+	std::vector<PhysicalMemory::AllocatedBlock> metadata_unmapped;
+	for (const auto& alias: mapped_aliases) {
+		GpuAccessMode alias_gpu_mode = GpuAccessMode::NoAccess;
+		if (!g_physical_memory->Unmap(alias.map_vaddr, alias.map_size, &alias_gpu_mode)) {
+			for (const auto& removed: metadata_unmapped) {
+				EXIT_IF(!g_physical_memory->Map(removed.map_vaddr, removed.start_addr,
+				                                removed.map_size, removed.prot, removed.mode,
+				                                removed.gpu_mode, removed.name,
+				                                removed.memory_type));
+			}
+			restore_owner_aliases(owner_unmapped);
+			restore_gpu_aliases();
+			return KERNEL_ERROR_EACCES;
+		}
+		metadata_unmapped.push_back(alias);
+	}
+
+	for (const auto& alias: mapped_aliases) {
+		EXIT_IF(!g_virtual_ranges->Remove(alias.map_vaddr, alias.map_size));
+	}
+
+	for (const auto& block: allocated_span) {
+		uint64_t      unused_vaddr = 0;
+		uint64_t      unused_size  = 0;
+		GpuAccessMode unused_gpu   = GpuAccessMode::NoAccess;
+		EXIT_IF(!g_physical_memory->Release(block.start_addr, block.size, &unused_vaddr,
+		                                    &unused_size, &unused_gpu));
+	}
+
+	if (g_free_callback != nullptr) {
+		for (const auto& alias: mapped_aliases) {
+			g_free_callback(alias.map_vaddr, alias.map_size);
+		}
+	}
+
+	return OK;
+}
+
+static int ValidateDirectReleaseRange(int64_t start, size_t len) {
+	constexpr uint64_t PAGE_SIZE = 0x4000;
+	return start < 0 || (static_cast<uint64_t>(start) & (PAGE_SIZE - 1u)) != 0 ||
+	               (len & (PAGE_SIZE - 1u)) != 0
+	           ? KERNEL_ERROR_EINVAL
+	           : OK;
+}
+
+int KYTY_SYSV_ABI KernelReleaseDirectMemory(int64_t start, size_t len) {
+	PRINT_NAME();
+
+	LOGF("\t start = 0x%016" PRIx64 "\n"
+	     "\t len   = 0x%016" PRIx64 "\n",
+	     start, len);
+
+	const int validation = ValidateDirectReleaseRange(start, len);
+	if (validation != OK) {
+		return validation;
+	}
+	if (len != 0) {
+		(void)ReleaseDirectMemoryInternal(start, len);
+	}
+	return OK;
+}
+
+int KYTY_SYSV_ABI KernelCheckedReleaseDirectMemory(int64_t start, size_t len) {
+	PRINT_NAME();
+
+	LOGF("\t start = 0x%016" PRIx64 "\n"
+	     "\t len   = 0x%016" PRIx64 "\n",
+	     start, len);
+
+	const int validation = ValidateDirectReleaseRange(start, len);
+	if (validation != OK || len == 0) {
+		return validation;
+	}
+
+	const int result = ReleaseDirectMemoryInternal(start, len);
+	return result == KERNEL_ERROR_EACCES ? KERNEL_ERROR_ENOENT : result;
+}
+
+// The ABI entry points and batch operations hold g_memory_operation_mutex.
+static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
+                           int64_t direct_memory_start, size_t alignment, const char* name,
+                           int type = -1) {
+	if (addr == nullptr) {
+		return KERNEL_ERROR_EFAULT;
+	}
+	ReplaceGapScope replace_gap_scope; // KYTY_FIX_REPLACE_GAP
+	constexpr uint64_t PAGE_SIZE              = 0x4000;
+	constexpr int      GUEST_MAP_FIXED        = 0x10;
+	constexpr int      GUEST_MAP_NO_OVERWRITE = 0x80;
+
+	if (len == 0 || (len & (PAGE_SIZE - 1u)) != 0 || direct_memory_start < 0 ||
+	    (static_cast<uint64_t>(direct_memory_start) & (PAGE_SIZE - 1u)) != 0 ||
+	    (alignment != 0 && (alignment & (alignment - 1u)) != 0 &&
+	     (alignment & (PAGE_SIZE - 1u)) != 0)) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	if ((prot & PROT_CPU_EXEC) != 0) {
+		return KERNEL_ERROR_EACCES;
+	}
+
+	bool fixed        = ((flags & GUEST_MAP_FIXED) != 0);
+	bool no_overwrite = ((flags & GUEST_MAP_NO_OVERWRITE) != 0);
+
+	VirtualMemory::Mode mode     = VirtualMemory::Mode::NoAccess;
+	GpuAccessMode       gpu_mode = GpuAccessMode::NoAccess;
+
+	if (!DecodeMemoryProtection(prot, &mode, &gpu_mode)) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	if (!g_physical_memory->CanMapDirect(static_cast<uint64_t>(direct_memory_start), len)) {
+		return KERNEL_ERROR_ENOMEM;
+	}
+
+	auto     in_addr         = reinterpret_cast<uint64_t>(*addr);
+	uint64_t out_addr        = 0;
+	bool     shared_backing  = false;
+	bool     reserved_target = false;
+	auto     shared_failure  = GuestBackingStore::FailureReason::None;
+	// Direct mappings must remain views of the single backing object. Anonymous fallbacks break
+	// aliasing and lose direct-memory contents when a range is unmapped and mapped again.
+	auto map_shared_fixed = [&](uint64_t target_addr) -> bool {
+		return g_guest_address_space->MapBacking(target_addr, len, direct_memory_start, mode,
+		                                         &shared_failure);
+	};
+	std::vector<PhysicalMemory::AllocatedBlock> replaced_mappings;
+	auto restore_mappings = [&](size_t count, bool restore_views) {
+		for (size_t index = 0; index < count; ++index) {
+			const auto& old = replaced_mappings[index];
+			if (restore_views) {
+				EXIT_IF(!g_guest_address_space->MapBacking(old.map_vaddr, old.map_size,
+				                                           old.start_addr, old.mode));
+			}
+			EXIT_IF(!g_physical_memory->Map(old.map_vaddr, old.start_addr, old.map_size,
+			                               old.prot, old.mode, old.gpu_mode, old.name,
+			                               old.memory_type));
+		}
+		MapGpuRange(in_addr, len);
+	};
+	if (fixed) {
+		if (in_addr == 0 || (in_addr & (PAGE_SIZE - 1u)) != 0 ||
+		    (alignment != 0 && in_addr % alignment != 0)) {
+			return KERNEL_ERROR_EINVAL;
+		}
+		if (no_overwrite && g_virtual_ranges->HasOverlap(in_addr, len)) {
+			return KERNEL_ERROR_ENOMEM;
+		}
+
+		std::vector<VirtualRanges::Range> reserved_ranges;
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+		if (g_virtual_ranges->QuerySpan(in_addr, len, &reserved_ranges) &&
+		    std::all_of(reserved_ranges.begin(), reserved_ranges.end(), [](const auto& range) {
+			    return range.type == VirtualRangeType::Direct;
+		    })) {
+			uint64_t covered = 0;
+			{
+				Common::LockGuard lock(g_physical_memory->GetMutex());
+				const auto&       all_mappings = g_physical_memory->GetMappings();
+				auto              it           = all_mappings.upper_bound(in_addr);
+				if (it != all_mappings.begin()) {
+					auto prev = std::prev(it);
+					if (prev->second.map_vaddr + prev->second.map_size > in_addr) {
+						it = prev;
+					}
+				}
+				for (; it != all_mappings.end() && it->second.map_vaddr < in_addr + len; ++it) {
+					const auto& mapping = it->second;
+					const auto  start   = std::max(in_addr, mapping.map_vaddr);
+					const auto end = std::min(in_addr + len, mapping.map_vaddr + mapping.map_size);
+					if (start >= end) {
+						continue;
+					}
+					auto old = mapping;
+					old.start_addr += start - old.map_vaddr;
+					old.map_vaddr = start;
+					old.size = old.map_size = end - start;
+					covered += old.map_size;
+					replaced_mappings.push_back(old);
+				}
+			}
+			if (covered != len) {
+				return KERNEL_ERROR_EBUSY;
+			}
+			UnmapGpuRange(in_addr, len, UnmapCaller::MapReplace);
+			for (size_t index = 0; index < replaced_mappings.size(); ++index) {
+				const auto& old = replaced_mappings[index];
+				GpuAccessMode old_gpu_mode = GpuAccessMode::NoAccess;
+				if (!g_physical_memory->Unmap(old.map_vaddr, old.map_size, &old_gpu_mode)) {
+					restore_mappings(index, false);
+					return KERNEL_ERROR_EBUSY;
+				}
+			}
+			// Keep the old view accessible until mmap atomically replaces it. In particular,
+			// do not publish a temporary reserved/PROT_NONE range between two direct views.
+			if (!map_shared_fixed(in_addr)) {
+				restore_mappings(replaced_mappings.size(), true);
+				return KERNEL_ERROR_ENOMEM;
+			}
+			out_addr       = in_addr;
+			shared_backing = true;
+		} else
+#endif
+		{
+			if (g_virtual_ranges->QuerySpan(in_addr, len, &reserved_ranges) &&
+			    std::all_of(reserved_ranges.begin(), reserved_ranges.end(), [](const auto& range) {
+				    return range.type == VirtualRangeType::Reserved;
+			    })) {
+				UnmapGpuRange(in_addr, len, UnmapCaller::MapOther);
+				reserved_target = true;
+			}
+			if (!reserved_target) TraceReplaceLive("direct", in_addr, len, direct_memory_start); // KYTY_TRACE_REPLACE_LIVE
+			if (!reserved_target && ReplaceFixedRangeWithReserved(in_addr, len)) {
+				reserved_target = true;
+			}
+			if (!reserved_target) {
+				return KERNEL_ERROR_ENOMEM;
+			}
+			if (map_shared_fixed(in_addr)) {
+				out_addr       = in_addr;
+				shared_backing = true;
+			}
+		}
+	} else {
+		constexpr size_t DEFAULT_ALIGNMENT = 0x4000;
+		alignment                          = (alignment != 0 ? alignment : DEFAULT_ALIGNMENT);
+		std::vector<VirtualRanges::Range> reserved_ranges;
+		if (in_addr != 0 && g_virtual_ranges->QuerySpan(in_addr, len, &reserved_ranges) &&
+		    std::all_of(reserved_ranges.begin(), reserved_ranges.end(), [](const auto& range) {
+			    return range.type == VirtualRangeType::Reserved;
+		    })) {
+			UnmapGpuRange(in_addr, len, UnmapCaller::MapOther);
+			reserved_target = true;
+			if (map_shared_fixed(in_addr)) {
+				out_addr       = in_addr;
+				shared_backing = true;
+			}
+		}
+		if (!reserved_target) {
+			out_addr = FindGuestFreeRange(in_addr, len, alignment);
+			if (out_addr != 0) {
+				UnmapGpuRange(out_addr, len, UnmapCaller::MapOther);
+				shared_backing = map_shared_fixed(out_addr);
+				if (!shared_backing) {
+					out_addr = 0;
+				}
+			}
+		}
+	}
+
+	*addr = reinterpret_cast<void*>(out_addr);
+
+	const char* shared_reason = "n/a";
+	if (!shared_backing) {
+		shared_reason = GuestBackingStore::GetFailureReasonName(shared_failure);
+	}
+
+	LOGF("\t in_addr  = 0x%016" PRIx64 "\n"
+	     "\t out_addr = 0x%016" PRIx64 "\n"
+	     "\t dmem     = 0x%016" PRIx64 "\n"
+	     "\t size     = 0x%016" PRIx64 "\n"
+	     "\t mode     = %s\n"
+	     "\t flags    = 0x%08" PRIx32 "\n"
+	     "\t align    = 0x%016" PRIx64 "\n"
+	     "\t gpu_mode = %s\n"
+	     "\t shared   = %s\n"
+	     "\t reason   = %s\n",
+	     in_addr, out_addr, static_cast<uint64_t>(direct_memory_start), len,
+	     magic_enum::enum_name(mode), static_cast<uint32_t>(flags), alignment,
+	     magic_enum::enum_name(gpu_mode), shared_backing ? "yes" : "no", shared_reason);
+
+	if (out_addr == 0) {
+		return KERNEL_ERROR_ENOMEM;
+	}
+
+	PhysicalMemory::AllocatedBlock mapped_block {};
+	g_physical_memory->Find(direct_memory_start, false, &mapped_block);
+	const int memory_type = type == -1 ? mapped_block.memory_type : type;
+	if (!g_physical_memory->Map(out_addr, direct_memory_start, len, prot, mode, gpu_mode, name,
+	                            memory_type)) {
+		LOGF_COLOR(Log::Color::Red, "\t [Fail]\n");
+		if (replaced_mappings.empty()) {
+			EXIT_IF(!g_guest_address_space->UnmapBacking(out_addr, len));
+		} else {
+			restore_mappings(replaced_mappings.size(), true);
+		}
+		return KERNEL_ERROR_EBUSY;
+	}
+
+	const bool published = !replaced_mappings.empty() || reserved_target
+	                           ? g_virtual_ranges->ReplaceSpan(
+	                                 out_addr, len, replaced_mappings.empty()
+	                                                    ? VirtualRangeType::Reserved
+	                                                    : VirtualRangeType::Direct,
+	                                 direct_memory_start,
+	                                 prot, memory_type, VirtualRangeType::Direct, name)
+	                           : g_virtual_ranges->Add(out_addr, len, direct_memory_start, prot,
+	                                                   memory_type,
+	                                                   VirtualRangeType::Direct, name);
+	if (!published) {
+		GpuAccessMode rollback_gpu_mode = GpuAccessMode::NoAccess;
+		EXIT_IF(!g_physical_memory->Unmap(out_addr, len, &rollback_gpu_mode));
+		if (replaced_mappings.empty()) {
+			EXIT_IF(!g_guest_address_space->UnmapBacking(out_addr, len));
+		} else {
+			restore_mappings(replaced_mappings.size(), true);
+		}
+		return KERNEL_ERROR_EBUSY;
+	}
+
+	MapGpuRange(out_addr, len);
+
+	if (g_alloc_callback != nullptr) {
+		g_alloc_callback(out_addr, len);
+	}
+
+	LOGF_COLOR(Log::Color::Green, "\t [Ok]\n");
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI KernelMapDirectMemory(void** addr, size_t len, int prot, int flags,
+                                        int64_t direct_memory_start, size_t alignment) {
+	PRINT_NAME();
+	Common::StartupTrace::Scope trace_scope(Common::StartupTrace::Counter::MemMap, len);
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	return MapDirectMemory(addr, len, prot, flags, direct_memory_start, alignment, "");
+}
+
+int KYTY_SYSV_ABI KernelMapDirectMemory2(void** addr, size_t len, int type, int prot, int flags,
+                                         int64_t direct_memory_start, size_t alignment) {
+	PRINT_NAME();
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	return MapDirectMemory(addr, len, prot, flags, direct_memory_start, alignment, "", type);
+}
+
+int MapAutomaticMemory(uint64_t vaddr, size_t size, int type, int prot) {
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	constexpr uint64_t                    page_size = 0x4000;
+	if (!IsAmmMemoryRange(vaddr, size)) return KERNEL_ERROR_EINVAL;
+
+	PhysicalMemory::PhysicalRanges ranges;
+	if (!g_physical_memory->ReserveAutomatic(size, &ranges)) {
+		return KERNEL_ERROR_EAGAIN;
+	}
+	uint64_t mapped = 0;
+	for (const auto& [offset, length]: ranges) {
+		void*     address = reinterpret_cast<void*>(vaddr + mapped);
+		const int result  = MapDirectMemory(&address, length, prot, 0x10,
+		                                    static_cast<int64_t>(offset), page_size, "", type);
+		if (result != OK) {
+			if (mapped != 0) {
+				EXIT_IF(UnmapMemory(vaddr, mapped) != OK);
+			}
+			g_physical_memory->RestoreAutomatic(ranges);
+			return result;
+		}
+		mapped += length;
+	}
+	return OK;
+}
+
+int KYTY_SYSV_ABI KernelMapNamedDirectMemory(void** addr, size_t len, int prot, int flags,
+                                             int64_t direct_memory_start, size_t alignment,
+                                             const char* name) {
+	PRINT_NAME();
+	Common::StartupTrace::Scope trace_scope(Common::StartupTrace::Counter::MemMap, len);
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	LOGF("\t name = %s\n", name != nullptr ? name : "(null)");
+
+	if (name == nullptr) {
+		return KERNEL_ERROR_EFAULT;
+	}
+
+	if (std::strlen(name) >= KERNEL_MAXIMUM_NAME_LENGTH) {
+		return KERNEL_ERROR_ENAMETOOLONG;
+	}
+
+	return MapDirectMemory(addr, len, prot, flags, direct_memory_start, alignment, name);
+}
+
+int KYTY_SYSV_ABI KernelIsAddressSanitizerEnabled() {
+	PRINT_NAME();
+
+	return 0;
+}
+
+int KYTY_SYSV_ABI KernelQueryMemoryProtection(void* addr, void** start, void** end, int* prot) {
+	PRINT_NAME();
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	EXIT_NOT_IMPLEMENTED(addr == nullptr);
+
+	VirtualRanges::Range range {};
+	if (!g_virtual_ranges->Query(reinterpret_cast<uint64_t>(addr), 0, &range)) {
+		return KERNEL_ERROR_EACCES;
+	}
+
+	if (start != nullptr) {
+		*start = reinterpret_cast<void*>(range.start);
+	}
+	if (end != nullptr) {
+		*end = reinterpret_cast<void*>(range.start + range.size);
+	}
+	if (prot != nullptr) {
+		*prot = range.protection;
+	}
+
+	return OK;
+}
+
+static bool ReplaceFixedRangeWithReserved(uint64_t start, uint64_t size) {
+
+	struct ReplacedChunk {
+		VirtualRanges::Range                        range {};
+		VirtualMemory::Mode                         mode     = VirtualMemory::Mode::NoAccess;
+		GpuAccessMode                               gpu_mode = GpuAccessMode::NoAccess;
+		std::vector<FlexibleMemory::AllocatedBlock> flexible_blocks;
+		bool                                        host_unmapped    = false;
+		bool                                        backend_unmapped = false;
+	};
+
+	std::vector<ReplacedChunk> chunks;
+	const auto                 end     = start + size;
+	auto                       current = start;
+
+	while (current < end) {
+		VirtualRanges::Range range {};
+		if (!g_virtual_ranges->Query(current, 1, &range)) {
+			break;
+		}
+		if (range.start >= end) {
+			break;
+		}
+		if (current < range.start) {
+			current = std::min<uint64_t>(end, range.start);
+			continue;
+		}
+
+		const auto range_end = range.start + range.size;
+		const auto chunk     = std::min<uint64_t>(end, range_end) - current;
+
+		ReplacedChunk replaced {};
+		replaced.range       = range;
+		replaced.range.start = current;
+		replaced.range.size  = chunk;
+		if (range.type == VirtualRangeType::Direct) {
+			replaced.range.offset += current - range.start;
+		}
+		DecodeMemoryProtection(replaced.range.protection, &replaced.mode, &replaced.gpu_mode);
+		if (range.type == VirtualRangeType::Direct &&
+		    !g_guest_address_space->BackingContains(current, chunk)) {
+			return false;
+		}
+		if (range.type == VirtualRangeType::Flexible &&
+		    !g_flexible_memory->Snapshot(current, chunk, &replaced.flexible_blocks)) {
+			return false;
+		}
+		if (range.type == VirtualRangeType::Pooled) {
+			EXIT("reserve-fixed replacement of pooled memory is unsupported: addr=0x%016" PRIx64
+			     " size=0x%016" PRIx64 "\n",
+			     replaced.range.start, replaced.range.size);
+		}
+		chunks.push_back(replaced);
+
+		current += chunk;
+	}
+
+	auto restore_chunks = [&chunks]() -> bool {
+		bool ok = true;
+		for (auto it = chunks.rbegin(); it != chunks.rend(); ++it) {
+			const auto& chunk            = *it;
+			bool        host_restored    = true;
+			bool        backend_restored = true;
+
+			if (chunk.range.type == VirtualRangeType::Direct) {
+				if (chunk.host_unmapped) {
+					host_restored = g_guest_address_space->MapBacking(
+					    chunk.range.start, chunk.range.size, chunk.range.offset, chunk.mode);
+				}
+				if (chunk.backend_unmapped) {
+					backend_restored = g_physical_memory->Map(
+					    chunk.range.start, chunk.range.offset, chunk.range.size,
+					    chunk.range.protection, chunk.mode, chunk.gpu_mode, chunk.range.name,
+					    chunk.range.memory_type);
+				}
+			} else if (chunk.range.type == VirtualRangeType::Flexible && chunk.backend_unmapped) {
+				host_restored = backend_restored =
+				    g_flexible_memory->Restore(chunk.flexible_blocks);
+			} else if (IsPrivateCommittedRangeType(chunk.range.type) && chunk.host_unmapped) {
+				host_restored =
+				    g_guest_address_space->Commit(chunk.range.start, chunk.range.size, chunk.mode);
+			}
+			ok = host_restored && backend_restored && ok;
+		}
+
+		for (const auto& chunk: chunks) {
+			const bool range_restored = g_virtual_ranges->Add(
+			    chunk.range.start, chunk.range.size, chunk.range.offset, chunk.range.protection,
+			    chunk.range.memory_type, chunk.range.type, chunk.range.name,
+			    chunk.range.disallow_merge);
+			ok = range_restored && ok;
+		}
+		if (ok) {
+			for (const auto& chunk: chunks) {
+				if (IsCommittedRangeType(chunk.range.type)) {
+					MapGpuRange(chunk.range.start, chunk.range.size);
+				}
+			}
+		}
+		return ok;
+	};
+
+	UnmapGpuRange(start, size, UnmapCaller::MapReplace); // (was Other: the report tells the replacement apart)
+	OpenReplaceGap(start, size); // KYTY_FIX_REPLACE_GAP: until the calling map or reserve returns
+	g_virtual_ranges->Remove(start, size);
+
+	for (auto& chunk: chunks) {
+		GpuAccessMode gpu_mode = GpuAccessMode::NoAccess;
+		bool          unmapped = true;
+
+		if (chunk.range.type == VirtualRangeType::Direct) {
+			if (!g_guest_address_space->UnmapBacking(chunk.range.start, chunk.range.size)) {
+				unmapped = false;
+			} else {
+				chunk.host_unmapped = true;
+			}
+			if (unmapped) {
+				unmapped = g_physical_memory->Unmap(chunk.range.start, chunk.range.size, &gpu_mode);
+				chunk.gpu_mode         = gpu_mode;
+				chunk.backend_unmapped = unmapped;
+			}
+		} else if (chunk.range.type == VirtualRangeType::Flexible) {
+			unmapped = g_flexible_memory->Unmap(chunk.range.start, chunk.range.size, &gpu_mode);
+			chunk.host_unmapped    = unmapped;
+			chunk.backend_unmapped = unmapped;
+			chunk.gpu_mode         = gpu_mode;
+		} else if (IsPrivateCommittedRangeType(chunk.range.type)) {
+			unmapped = g_guest_address_space->ReleaseCommitted(chunk.range.start, chunk.range.size);
+			chunk.host_unmapped    = unmapped;
+			chunk.backend_unmapped = unmapped;
+		} else if (IsReservedRangeType(chunk.range.type)) {
+			unmapped = g_guest_address_space->ReleaseFree(chunk.range.start, chunk.range.size);
+		} else {
+			unmapped = false;
+		}
+		if (chunk.range.type == VirtualRangeType::Direct) {
+			chunk.gpu_mode         = gpu_mode;
+			chunk.backend_unmapped = chunk.backend_unmapped && unmapped;
+		}
+
+		if (!unmapped) {
+			LOGF_COLOR(Log::Color::Red,
+			           "\t reserve-fixed replace: backend unmap failed at 0x%016" PRIx64
+			           ", size=0x%016" PRIx64 ", type=%s\n",
+			           chunk.range.start, chunk.range.size,
+			           magic_enum::enum_name(chunk.range.type));
+			if (!restore_chunks()) {
+				EXIT("reserve-fixed backend-unmap rollback failed\n");
+			}
+			return false;
+		}
+	}
+
+	if (!g_guest_address_space->ReserveFixed(start, size)) {
+		if (!restore_chunks()) {
+			EXIT("reserve-fixed host-reservation rollback failed\n");
+		}
+		return false;
+	}
+
+	bool range_added = false;
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+	if (g_test_fail_next_fixed_reserve_range_add) {
+		g_test_fail_next_fixed_reserve_range_add = false;
+	} else
+#endif
+	{
+		range_added =
+		    g_virtual_ranges->Add(start, size, 0, 0, 0, VirtualRangeType::Reserved, "anon");
+	}
+	if (!range_added) {
+		LOGF_COLOR(Log::Color::Red,
+		           "\t reserve-fixed replace: range add failed at 0x%016" PRIx64
+		           ", size=0x%016" PRIx64 "\n",
+		           start, size);
+		if (!restore_chunks()) {
+			EXIT("reserve-fixed range-registration rollback failed\n");
+		}
+		auto free_start = start;
+		for (const auto& chunk: chunks) {
+			if (free_start < chunk.range.start &&
+			    !g_guest_address_space->ReleaseFree(free_start, chunk.range.start - free_start)) {
+				EXIT("reserve-fixed range-registration gap cleanup failed\n");
+			}
+			free_start = chunk.range.start + chunk.range.size;
+		}
+		if (free_start < start + size &&
+		    !g_guest_address_space->ReleaseFree(free_start, start + size - free_start)) {
+			EXIT("reserve-fixed range-registration tail cleanup failed\n");
+		}
+		return false;
+	}
+
+	for (const auto& chunk: chunks) {
+		if (g_free_callback != nullptr && IsCommittedRangeType(chunk.range.type)) {
+			g_free_callback(chunk.range.start, chunk.range.size);
+		}
+	}
+
+	return true;
+}
+
+int KYTY_SYSV_ABI KernelReserveVirtualRange(void** addr, size_t len, int flags, size_t alignment) {
+	PRINT_NAME();
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	ReplaceGapScope                       replace_gap_scope; // KYTY_FIX_REPLACE_GAP
+
+	const auto in_addr = (addr != nullptr ? reinterpret_cast<uint64_t>(*addr) : 0);
+
+	LOGF("\t in_addr   = 0x%016" PRIx64 "\n"
+	     "\t len       = 0x%016" PRIx64 "\n"
+	     "\t flags     = 0x%08" PRIx32 "\n"
+	     "\t alignment = 0x%016" PRIx64 "\n",
+	     in_addr, len, flags, alignment);
+
+	constexpr size_t PAGE_SIZE              = 0x4000;
+	constexpr int    GUEST_MAP_FIXED        = 0x10;
+	constexpr int    GUEST_MAP_NO_OVERWRITE = 0x80;
+
+	if (addr == nullptr || len == 0 || (len & (PAGE_SIZE - 1)) != 0) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	if (alignment != 0 && (alignment & (alignment - 1)) != 0 &&
+	    (alignment & (PAGE_SIZE - 1)) != 0) {
+		return KERNEL_ERROR_EINVAL;
+	}
+
+	uint64_t out_addr            = 0;
+	bool     range_already_added = false;
+	if ((flags & GUEST_MAP_FIXED) != 0) {
+		if (in_addr == 0 || (in_addr & (PAGE_SIZE - 1)) != 0) {
+			return KERNEL_ERROR_EINVAL;
+		}
+		if ((flags & GUEST_MAP_NO_OVERWRITE) != 0 && g_virtual_ranges->HasOverlap(in_addr, len)) {
+			return KERNEL_ERROR_ENOMEM;
+		}
+		TraceReplaceLive("reserve", in_addr, len, -1); // KYTY_TRACE_REPLACE_LIVE
+		if (ReplaceFixedRangeWithReserved(in_addr, len)) {
+			out_addr            = in_addr;
+			range_already_added = true;
+		}
+	} else {
+		alignment = (alignment != 0 ? alignment : PAGE_SIZE);
+		out_addr  = FindGuestFreeRange(in_addr, len, alignment);
+		if (out_addr != 0) {
+			UnmapGpuRange(out_addr, len, UnmapCaller::Reserve);
+		}
+	}
+
+	if (out_addr == 0) {
+		return KERNEL_ERROR_ENOMEM;
+	}
+
+	if (!range_already_added &&
+	    !g_virtual_ranges->Add(out_addr, len, 0, 0, 0, VirtualRangeType::Reserved, "anon")) {
+		return KERNEL_ERROR_EBUSY;
+	}
+
+	*addr = reinterpret_cast<void*>(out_addr);
+
+	LOGF("\t out_addr  = 0x%016" PRIx64 "\n", out_addr);
+
+	return OK;
+}
+
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+void TestSetGpuRangeCallback(void (*callback)(bool, uint64_t, size_t)) {
+	g_test_gpu_range = callback;
+}
+
+void TestBeforeNextBackingMap(callback_func_t callback) {
+	g_test_before_backing_map = callback;
+}
+
+void TestSetBackingReadCallback(callback_func_t callback) {
+	g_test_backing_read = callback;
+}
+
+void TestFailNextPhysicalMemoryUnmap() {
+	TestFailPhysicalMemoryUnmapAfter(0);
+}
+
+void TestFailPhysicalMemoryUnmapAfter(uint32_t successful_unmaps) {
+	g_test_physical_memory_unmaps_before_failure = successful_unmaps;
+}
+
+void TestFailGuestBackingStoreUnmapAfter(uint32_t successful_unmaps) {
+	g_test_backing_store_unmaps_before_failure = successful_unmaps;
+}
+
+void TestFailNextFixedReserveRangeRegistration() {
+	g_test_fail_next_fixed_reserve_range_add = true;
+}
+
+void TestFailNextVirtualRangeReplacement() {
+	g_test_fail_next_range_replace = true;
+}
+
+bool TestPlaceholderRangeIsFree(uint64_t vaddr, uint64_t size) {
+	return g_guest_address_space->TestContainsFree(vaddr, size);
+}
+
+bool TestGuestAddressRangeIsOwned(uint64_t vaddr, uint64_t size) {
+	return g_guest_address_space->Owns(vaddr, size);
+}
+
+bool TestGuestBackingOutsideAddressSpace() {
+	return !g_guest_address_space->OverlapsOwned(g_guest_address_space->GetBackingBase(),
+	                                             g_guest_address_space->GetBackingSize());
+}
+
+uint64_t TestGuestBackingSize() {
+	return g_guest_address_space->GetBackingSize();
+}
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+bool TestWindowsBackingViewModes() {
+	constexpr uint64_t size = 0x10000;
+	GuestBackingStore backing(size);
+	void* placeholder = VirtualAlloc2(GetCurrentProcess(), nullptr, size,
+	                                  MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
+	                                  nullptr, 0);
+	if (placeholder == nullptr) {
+		return false;
+	}
+	const auto address = reinterpret_cast<uint64_t>(placeholder);
+	bool valid = true;
+	for (auto [mode, protection]: std::array {
+	         std::pair {VirtualMemory::Mode::NoAccess, DWORD {PAGE_NOACCESS}},
+	         std::pair {VirtualMemory::Mode::Read, DWORD {PAGE_READONLY}},
+	         std::pair {VirtualMemory::Mode::ReadWrite, DWORD {PAGE_READWRITE}},
+	         std::pair {VirtualMemory::Mode::ExecuteReadWrite, DWORD {PAGE_EXECUTE_READWRITE}}}) {
+		if (!backing.MapFixed(address, size, 0, mode)) {
+			valid = false;
+			break;
+		}
+		MEMORY_BASIC_INFORMATION info {};
+		valid = VirtualQuery(placeholder, &info, sizeof(info)) != 0 &&
+		        info.Type == MEM_MAPPED && info.Protect == protection && valid;
+		EXIT_IF(!backing.Unmap(address, size));
+	}
+	return VirtualFree(placeholder, 0, MEM_RELEASE) != 0 && valid;
+}
+#endif
+
+bool TestGuestFreeRangeBounds() {
+	return GuestFreeRangeContains(0x10000, 0x20000, 0x18000, 0x4000) &&
+	       !GuestFreeRangeContains(0x10000, 0x20000, 0x40000, 0x4000) &&
+	       !GuestFreeRangeContains(UINT64_MAX - 0x1000, 0x2000, UINT64_MAX - 0x800, 0x400);
+}
+#endif
+
+int KYTY_SYSV_ABI KernelVirtualQuery(const void* addr, int flags, VirtualQueryInfo* info,
+                                     uint64_t info_size) {
+	PRINT_NAME();
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	auto vaddr = reinterpret_cast<uint64_t>(addr);
+
+	LOGF("\t addr      = 0x%016" PRIx64 "\n"
+	     "\t flags     = 0x%08" PRIx32 "\n"
+	     "\t info_size = 0x%016" PRIx64 "\n",
+	     vaddr, flags, info_size);
+
+	if (info == nullptr || info_size != sizeof(VirtualQueryInfo) || (flags != 0 && flags != 1)) {
+		return KERNEL_ERROR_EINVAL;
+	}
+
+	VirtualRanges::Range candidate {};
+	if (!g_virtual_ranges->Query(vaddr, flags, &candidate)) {
+		return KERNEL_ERROR_EACCES;
+	}
+
+	std::memset(info, 0, sizeof(VirtualQueryInfo));
+	info->start        = candidate.start;
+	info->end          = candidate.start + candidate.size;
+	info->offset       = candidate.offset;
+	info->protection   = candidate.protection;
+	info->memory_type  = candidate.memory_type;
+	info->is_flexible  = (candidate.type == VirtualRangeType::Flexible ? 1 : 0);
+	info->is_direct    = (candidate.type == VirtualRangeType::Direct ? 1 : 0);
+	info->is_stack     = (candidate.type == VirtualRangeType::Stack ? 1 : 0);
+	info->is_pooled    = (IsPooledRangeType(candidate.type) ? 1 : 0);
+	info->is_committed = (IsCommittedRangeType(candidate.type) ? 1 : 0);
+	info->is_gpu_prt   = IsInPrtAperture(vaddr);
+	CopyVirtualRangeName(info->name, candidate.name);
+
+	static std::atomic<uint32_t> log_count {0};
+	if (log_count.fetch_add(1) < 64) {
+		LOGF("\t start       = 0x%016" PRIx64 "\n"
+		     "\t end         = 0x%016" PRIx64 "\n"
+		     "\t offset      = 0x%016" PRIx64 "\n"
+		     "\t protection  = 0x%08" PRIx32 "\n"
+		     "\t memory_type = %d\n"
+		     "\t flexible    = %d\n"
+		     "\t direct      = %d\n"
+		     "\t name        = %s\n",
+		     static_cast<uint64_t>(info->start), static_cast<uint64_t>(info->end), info->offset,
+		     info->protection, info->memory_type, static_cast<int>(info->is_flexible),
+		     static_cast<int>(info->is_direct), info->name);
+	}
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI KernelIsStack(void* addr, void** start, void** end) {
+	PRINT_NAME();
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	auto vaddr = reinterpret_cast<uint64_t>(addr);
+
+	LOGF("\t addr = 0x%016" PRIx64 "\n", vaddr);
+
+	VirtualRanges::Range candidate {};
+	if (!g_virtual_ranges->Query(vaddr, 0, &candidate)) {
+		return KERNEL_ERROR_EACCES;
+	}
+
+	uint64_t stack_start = 0;
+	uint64_t stack_end   = 0;
+	if (candidate.type == VirtualRangeType::Stack) {
+		stack_start = candidate.start;
+		stack_end   = candidate.start + candidate.size;
+	}
+
+	if (start != nullptr) {
+		*start = reinterpret_cast<void*>(stack_start);
+	}
+
+	if (end != nullptr) {
+		*end = reinterpret_cast<void*>(stack_end);
+	}
+
+	LOGF("\t start = 0x%016" PRIx64 "\n"
+	     "\t end   = 0x%016" PRIx64 "\n",
+	     stack_start, stack_end);
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI KernelAvailableFlexibleMemorySize(size_t* size) {
+	PRINT_NAME();
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	if (size == nullptr) {
+		return KERNEL_ERROR_EINVAL;
+	}
+
+	*size = g_flexible_memory->Available();
+
+	LOGF("\t *size = 0x%016" PRIx64 "\n", *size);
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI KernelConfiguredFlexibleMemorySize(size_t* size) {
+	PRINT_NAME();
+
+	if (size == nullptr) {
+		return KERNEL_ERROR_EINVAL;
+	}
+
+	*size = FlexibleMemory::Size();
+
+	LOGF("\t *size = 0x%016" PRIx64 "\n", *size);
+
+	return OK;
+}
+
+static int ProgramProtection(VirtualMemory::Mode mode) {
+	const auto protection = static_cast<int>(mode);
+	if ((protection & ~(PROT_CPU_READ | PROT_CPU_WRITE | PROT_CPU_EXEC)) != 0) {
+		EXIT("unsupported program-memory protection: 0x%08x\n", protection);
+	}
+	return protection;
+}
+
+static std::vector<VirtualRanges::Range> RequireGuestRuntimeMemory(uint64_t vaddr, uint64_t size) {
+	std::vector<VirtualRanges::Range> ranges;
+	if (g_virtual_ranges == nullptr || !g_virtual_ranges->QuerySpan(vaddr, size, &ranges) ||
+	    std::any_of(ranges.begin(), ranges.end(), [](const auto& range) {
+		    return range.type != VirtualRangeType::Code && range.type != VirtualRangeType::Runtime;
+	    })) {
+		EXIT("guest runtime range is not fully mapped: addr=0x%016" PRIx64 " size=0x%016" PRIx64
+		     "\n",
+		     vaddr, size);
+	}
+	return ranges;
+}
+
+static uint64_t AllocateGuestRuntimeMemory(uint64_t search_addr, uint64_t size,
+                                           VirtualMemory::Mode mode, const char* name,
+                                           VirtualRangeType type, bool fixed) {
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	constexpr uint64_t GuestPageSize = 0x4000;
+	if (size == 0 || size > UINT64_MAX - (GuestPageSize - 1u) || name == nullptr ||
+	    (fixed && (search_addr == 0 || (search_addr & (GuestPageSize - 1u)) != 0))) {
+		return 0;
+	}
+	const auto mapped_size = (size + GuestPageSize - 1u) & ~(GuestPageSize - 1u);
+	const auto vaddr =
+	    fixed ? search_addr : FindGuestFreeRange(search_addr, mapped_size, GuestPageSize);
+	if (vaddr == 0 || g_virtual_ranges->HasOverlap(vaddr, mapped_size)) {
+		return 0;
+	}
+	UnmapGpuRange(vaddr, mapped_size);
+	if (!g_guest_address_space->Commit(vaddr, mapped_size, mode)) {
+		return 0;
+	}
+	if (!g_virtual_ranges->Add(vaddr, mapped_size, 0, ProgramProtection(mode), 0, type, name)) {
+		EXIT_IF(!g_guest_address_space->ReleaseCommitted(vaddr, mapped_size));
+		return 0;
+	}
+	MapGpuRange(vaddr, mapped_size);
+	return vaddr;
+}
+
+uint64_t AllocateProgramMemory(uint64_t search_addr, uint64_t size, VirtualMemory::Mode mode,
+                               const char* name) {
+	return AllocateGuestRuntimeMemory(search_addr, size, mode, name, VirtualRangeType::Code, false);
+}
+
+void SetProgramMemoryProtection(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) {
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	const auto ranges = RequireGuestRuntimeMemory(vaddr, size);
+	if (std::any_of(ranges.begin(), ranges.end(),
+	                [](const auto& range) { return range.type != VirtualRangeType::Code; })) {
+		EXIT("program-memory range is not fully mapped: addr=0x%016" PRIx64 " size=0x%016" PRIx64
+		     "\n",
+		     vaddr, size);
+	}
+
+	const auto host_mode = VirtualMemory::IsExecute(mode) ? VirtualMemory::Mode::ExecuteReadWrite
+	                                                      : VirtualMemory::Mode::ReadWrite;
+	EXIT_IF(!g_guest_address_space->Protect(vaddr, size, host_mode));
+	g_virtual_ranges->Protect(vaddr, size, ProgramProtection(mode));
+}
+
+uint64_t AllocateRuntimeMemory(uint64_t search_addr, uint64_t size, VirtualMemory::Mode mode,
+                               const char* name, bool fixed) {
+	return AllocateGuestRuntimeMemory(search_addr, size, mode, name, VirtualRangeType::Runtime,
+	                                  fixed);
+}
+
+uint64_t AllocateGuestStackMemory(uint64_t search_addr, uint64_t size, VirtualMemory::Mode mode,
+                                  const char* name) {
+	const auto vaddr =
+	    AllocateGuestRuntimeMemory(search_addr, size, mode, name, VirtualRangeType::Stack, false);
+	if (vaddr != 0 && g_alloc_callback != nullptr) {
+		g_alloc_callback(vaddr, size);
+	}
+	return vaddr;
+}
+
+bool ProtectGuestMemory(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode,
+                        VirtualMemory::Mode* old_mode) {
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	constexpr uint64_t                    GuestPageSize = 0x4000;
+	if (vaddr == 0 || size == 0 || size > UINT64_MAX - (vaddr & (GuestPageSize - 1u))) {
+		return false;
+	}
+	const auto aligned_addr = vaddr & ~(GuestPageSize - 1u);
+	const auto aligned_size =
+	    (size + (vaddr - aligned_addr) + GuestPageSize - 1u) & ~(GuestPageSize - 1u);
+	const auto ranges = RequireGuestRuntimeMemory(aligned_addr, aligned_size);
+	if (old_mode != nullptr) {
+		*old_mode = static_cast<VirtualMemory::Mode>(
+		    ranges.front().protection & (PROT_CPU_READ | PROT_CPU_WRITE | PROT_CPU_EXEC));
+	}
+	if (!g_guest_address_space->Protect(aligned_addr, aligned_size, mode)) {
+		return false;
+	}
+	g_virtual_ranges->Protect(aligned_addr, aligned_size, ProgramProtection(mode));
+	return true;
+}
+
+bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) {
+	return g_guest_address_space != nullptr &&
+	       g_guest_address_space->ProtectTransient(vaddr, size, mode);
+}
+
+bool FreeGuestMemory(uint64_t vaddr, uint64_t size) {
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	constexpr uint64_t GuestPageSize = 0x4000;
+	if (vaddr == 0 || size == 0 || size > UINT64_MAX - (GuestPageSize - 1u)) {
+		return false;
+	}
+	const auto mapped_size = (size + GuestPageSize - 1u) & ~(GuestPageSize - 1u);
+	(void)RequireGuestRuntimeMemory(vaddr, mapped_size);
+	UnmapGpuRange(vaddr, mapped_size);
+	return FreeGuestMemoryOwner(vaddr, mapped_size);
+}
+
+// The ABI entry points and batch operations hold g_memory_operation_mutex.
+static int ProtectMemory(const void* addr, size_t len, int prot) {
+	auto vaddr = reinterpret_cast<uint64_t>(addr);
+
+	LOGF("\t addr = 0x%016" PRIx64 "\n"
+	     "\t len  = 0x%016" PRIx64 "\n",
+	     vaddr, static_cast<uint64_t>(len));
+
+	constexpr uint64_t PAGE_SIZE    = 0x4000;
+	auto               aligned_addr = vaddr & ~(PAGE_SIZE - 1);
+	const auto         page_offset  = vaddr - aligned_addr;
+	if (len > UINT64_MAX - page_offset || len + page_offset > UINT64_MAX - (PAGE_SIZE - 1)) {
+		EXIT("memory-protection range overflows: addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
+		     vaddr, static_cast<uint64_t>(len));
+	}
+	auto aligned_len = (len + page_offset + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+
+	if (aligned_len == 0) {
+		return OK;
+	}
+
+	VirtualMemory::Mode mode     = VirtualMemory::Mode::NoAccess;
+	GpuAccessMode       gpu_mode = GpuAccessMode::NoAccess;
+
+	if (!DecodeMemoryProtection(prot, &mode, &gpu_mode)) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	std::vector<VirtualRanges::Range> old_ranges;
+	if (!g_virtual_ranges->QuerySpan(aligned_addr, aligned_len, &old_ranges) ||
+	    std::any_of(old_ranges.begin(), old_ranges.end(),
+	                [](const auto& range) { return !IsCommittedRangeType(range.type); })) {
+		EXIT("memory-protection range is not fully mapped: addr=0x%016" PRIx64 " size=0x%016" PRIx64
+		     "\n",
+		     aligned_addr, aligned_len);
+	}
+	const auto old_mode = static_cast<VirtualMemory::Mode>(
+	    old_ranges.front().protection & (PROT_CPU_READ | PROT_CPU_WRITE | PROT_CPU_EXEC));
+	bool ok = g_guest_address_space->Protect(aligned_addr, aligned_len, mode);
+
+	if (!ok) {
+		EXIT("host memory-protection update failed: addr=0x%016" PRIx64 " size=0x%016" PRIx64
+		     " prot=0x%08x\n",
+		     aligned_addr, aligned_len, prot);
+	}
+	for (const auto& old_range: old_ranges) {
+		if (old_range.type == VirtualRangeType::Direct) {
+			g_physical_memory->ProtectMapping(old_range.start, old_range.size, prot, mode,
+			                                  gpu_mode);
+		} else if (old_range.type == VirtualRangeType::Flexible) {
+			g_flexible_memory->Protect(old_range.start, old_range.size, prot, mode, gpu_mode);
+		}
+	}
+	g_virtual_ranges->Protect(aligned_addr, aligned_len, prot);
+
+	LOGF("\t prot: %s -> %s\n", magic_enum::enum_name(old_mode), magic_enum::enum_name(mode));
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI KernelMprotect(const void* addr, size_t len, int prot) {
+	PRINT_NAME();
+	Common::StartupTrace::Scope trace_scope(Common::StartupTrace::Counter::MemProtect, len);
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	return ProtectMemory(addr, len, prot);
+}
+
+int KYTY_SYSV_ABI KernelMtypeprotect(const void* addr, size_t len, int type, int prot) {
+	PRINT_NAME();
+	Common::StartupTrace::Scope trace_scope(Common::StartupTrace::Counter::MemProtect, len);
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+	LOGF("\t type = %d\n", type);
+	return ProtectMemory(addr, len, prot);
+}
+
+struct BatchGpuUnmapScope {
+	bool active = false;
+
+	explicit BatchGpuUnmapScope(const KernelBatchMapEntry* entries, int num_entries, int flags) {
+		if (g_gpu_resources == nullptr || num_entries <= 1 || t_batch_preunmapped_active) return;
+		constexpr int GUEST_MAP_FIXED = 0x10;
+		const bool    fixed           = (flags & GUEST_MAP_FIXED) != 0;
+		Graphics::RangeSet merged;
+		for (int i = 0; i < num_entries; ++i) {
+			const auto& e = entries[i];
+			if (e.length == 0 || e.operation < 0 || e.operation > 4) break;
+			if (e.operation == 1 || (e.operation == 0 && fixed && e.start != nullptr)) {
+				const auto start = reinterpret_cast<uint64_t>(e.start);
+				if (IsGpuAddressRange(start, e.length)) merged.Add(start, e.length);
+			}
+		}
+		if (merged.Empty()) return;
+		std::vector<Graphics::GuestRange> ranges;
+		merged.ForEach([&](uint64_t start, uint64_t end) {
+			if (end > start) ranges.push_back(Graphics::GuestRange {start, end - start});
+		});
+		if (ranges.empty()) return;
+		GetGpuResources().UnmapMemoryBatch(ranges);
+		t_batch_preunmapped        = std::move(merged);
+		t_batch_preunmapped_active = true;
+		active                     = true;
+	}
+
+	~BatchGpuUnmapScope() {
+		if (!active) return;
+		t_batch_preunmapped_active = false;
+		if (!t_batch_preunmapped.Empty() && g_gpu_resources != nullptr && g_virtual_ranges != nullptr) {
+			std::vector<Graphics::GuestRange> restore;
+			t_batch_preunmapped.ForEach([&](uint64_t start, uint64_t end) {
+				if (end > start) g_virtual_ranges->QueryCommittedSubranges(start, end - start, &restore);
+			});
+			for (const auto& r: restore) {
+				if (IsGpuAddressRange(r.address, r.size)) GetGpuResources().MapMemory(r.address, r.size);
+			}
+		}
+		t_batch_preunmapped.Clear();
+	}
+
+	BatchGpuUnmapScope(const BatchGpuUnmapScope&)            = delete;
+	BatchGpuUnmapScope& operator=(const BatchGpuUnmapScope&) = delete;
+};
+
+int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
+                                  int* num_entries_out, int flags) {
+	PRINT_NAME();
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	LOGF("\t entries         = %p\n"
+	     "\t num_entries     = %d\n"
+	     "\t num_entries_out = %p\n"
+	     "\t flags           = 0x%08" PRIx32 "\n",
+	     static_cast<void*>(entries), num_entries, static_cast<void*>(num_entries_out),
+	     static_cast<uint32_t>(flags));
+
+	enum MemoryOpTypes {
+		MAP_OP_MAP_DIRECT   = 0,
+		MAP_OP_UNMAP        = 1,
+		MAP_OP_PROTECT      = 2,
+		MAP_OP_MAP_FLEXIBLE = 3,
+		MAP_OP_TYPE_PROTECT = 4,
+	};
+
+	if (entries == nullptr || num_entries < 0) return KERNEL_ERROR_EINVAL;
+
+	BatchGpuUnmapScope gpu_unmap_scope(entries, num_entries, flags);
+
+	constexpr int GUEST_MAP_FIXED = 0x10;
+	const bool    fixed           = (flags & GUEST_MAP_FIXED) != 0;
+
+	auto execute_single = [&](KernelBatchMapEntry* entry) -> int {
+		switch (entry->operation) {
+			case MAP_OP_MAP_DIRECT:
+				return MapDirectMemory(&entry->start, entry->length, entry->protection, flags,
+				                       static_cast<int64_t>(entry->offset), 0, "anon");
+			case MAP_OP_UNMAP:
+				return UnmapMemory(reinterpret_cast<uint64_t>(entry->start), entry->length);
+			case MAP_OP_PROTECT:
+			case MAP_OP_TYPE_PROTECT:
+				return ProtectMemory(entry->start, entry->length, entry->protection);
+			case MAP_OP_MAP_FLEXIBLE:
+				return MapFlexibleMemory(&entry->start, entry->length, entry->protection, flags, "anon");
+			default: return KERNEL_ERROR_EINVAL;
+		}
+	};
+
+	int processed = 0;
+
+	for (int i = 0; i < num_entries;) {
+		auto* entry = &entries[i];
+
+		LOGF("\t [%d] start = %p, offset = 0x%016" PRIx64 ", length = 0x%016" PRIx64
+		     ", prot = 0x%02" PRIx32 ", type = 0x%02" PRIx32 ", op = %d\n",
+		     i, entry->start, entry->offset, entry->length,
+		     static_cast<uint32_t>(entry->protection), static_cast<uint32_t>(entry->type),
+		     entry->operation);
+
+		if (entry->length == 0 || entry->operation < MAP_OP_MAP_DIRECT ||
+		    entry->operation > MAP_OP_TYPE_PROTECT) {
+			break;
+		}
+
+		int      run_end   = i + 1;
+		uint64_t run_start = reinterpret_cast<uint64_t>(entry->start);
+		uint64_t total_len = entry->length;
+
+		if (entry->operation == MAP_OP_UNMAP) {
+			while (run_end < num_entries) {
+				const auto& next = entries[run_end];
+				if (next.operation != MAP_OP_UNMAP || next.length == 0 ||
+				    total_len > UINT64_MAX - next.length || run_start > UINT64_MAX - total_len ||
+				    reinterpret_cast<uint64_t>(next.start) != run_start + total_len) break;
+				total_len += next.length;
+				++run_end;
+			}
+		} else if (entry->operation == MAP_OP_MAP_DIRECT && fixed && entry->start != nullptr) {
+			while (run_end < num_entries) {
+				const auto& next = entries[run_end];
+				if (next.operation != MAP_OP_MAP_DIRECT || next.length == 0 ||
+				    next.protection != entry->protection || next.type != entry->type ||
+				    total_len > UINT64_MAX - next.length || run_start > UINT64_MAX - total_len ||
+				    entry->offset > UINT64_MAX - total_len ||
+				    reinterpret_cast<uint64_t>(next.start) != run_start + total_len ||
+				    next.offset != entry->offset + total_len) break;
+				total_len += next.length;
+				++run_end;
+			}
+		} else if (entry->operation == MAP_OP_PROTECT || entry->operation == MAP_OP_TYPE_PROTECT) {
+			while (run_end < num_entries) {
+				const auto& next = entries[run_end];
+				if ((next.operation != MAP_OP_PROTECT && next.operation != MAP_OP_TYPE_PROTECT) ||
+				    next.length == 0 || next.protection != entry->protection ||
+				    total_len > UINT64_MAX - next.length || run_start > UINT64_MAX - total_len ||
+				    reinterpret_cast<uint64_t>(next.start) != run_start + total_len) break;
+				total_len += next.length;
+				++run_end;
+			}
+		}
+
+		const int run_len = run_end - i;
+		int       result  = OK;
+		if (run_len > 1) {
+			if (entry->operation == MAP_OP_UNMAP) {
+				result = UnmapMemory(run_start, total_len);
+			} else if (entry->operation == MAP_OP_MAP_DIRECT) {
+				void* run_ptr = entry->start;
+				result        = MapDirectMemory(&run_ptr, total_len, entry->protection, flags,
+				                                static_cast<int64_t>(entry->offset), 0, "anon");
+			} else {
+				result = ProtectMemory(entry->start, total_len, entry->protection);
+			}
+			if (result == OK) {
+				i = run_end;
+				processed += run_len;
+				continue;
+			}
+			for (int j = i; j < run_end; ++j, ++processed) {
+				result = execute_single(&entries[j]);
+				if (result != OK) {
+					if (num_entries_out != nullptr) *num_entries_out = processed;
+					return result;
+				}
+			}
+			i = run_end;
+			continue;
+		}
+
+		result = execute_single(entry);
+		if (result != OK) {
+			if (num_entries_out != nullptr) *num_entries_out = processed;
+			return result;
+		}
+		++i;
+		++processed;
+	}
+
+	if (num_entries_out != nullptr) *num_entries_out = processed;
+
+	return (processed == num_entries ? OK : KERNEL_ERROR_EINVAL);
+}
+
+int KYTY_SYSV_ABI KernelBatchMap(KernelBatchMapEntry* entries, int num_entries,
+                                 int* num_entries_out) {
+	constexpr int GUEST_MAP_FIXED = 0x10;
+	return KernelBatchMap2(entries, num_entries, num_entries_out, GUEST_MAP_FIXED);
+}
+
+static bool IsAligned(uint64_t value, uint64_t alignment) {
+	return alignment == 0 || (value & (alignment - 1u)) == 0;
+}
+
+static void MemoryPoolSubtractCommitted(uint64_t len) {
+	auto current = g_memory_pool_committed.load(std::memory_order_relaxed);
+	while (current != 0) {
+		const auto next = (current > len ? current - len : 0);
+		if (g_memory_pool_committed.compare_exchange_weak(current, next,
+		                                                  std::memory_order_relaxed)) {
+			return;
+		}
+	}
+}
+
+int KYTY_SYSV_ABI KernelMemoryPoolExpand(int64_t search_start, int64_t search_end, size_t len,
+                                         size_t alignment, int64_t* phys_addr_out) {
+	PRINT_NAME();
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	constexpr uint64_t POOL_PAGE_SIZE = 0x10000;
+	if (search_start < 0 || search_end <= search_start || len == 0 ||
+	    (len & (POOL_PAGE_SIZE - 1u)) != 0 || phys_addr_out == nullptr ||
+	    (alignment != 0 &&
+	     (!std::has_single_bit(alignment) || (alignment & (POOL_PAGE_SIZE - 1u)) != 0))) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	if (static_cast<uint64_t>(search_end - search_start) < len) {
+		return KERNEL_ERROR_ENOMEM;
+	}
+
+	const auto effective_alignment = (alignment != 0 ? alignment : POOL_PAGE_SIZE);
+	uint64_t   phys_addr           = 0;
+	if (!g_physical_memory->Alloc(static_cast<uint64_t>(search_start),
+	                              static_cast<uint64_t>(search_end), len, effective_alignment,
+	                              &phys_addr, 0, PhysicalMemory::AllocationKind::Pooled)) {
+		return KERNEL_ERROR_ENOMEM;
+	}
+
+	g_pooled_memory->Expand(phys_addr, len);
+	*phys_addr_out = static_cast<int64_t>(phys_addr);
+
+	LOGF("\t search_start = 0x%016" PRIx64 "\n"
+	     "\t search_end   = 0x%016" PRIx64 "\n"
+	     "\t len          = 0x%016" PRIx64 "\n"
+	     "\t alignment    = 0x%016" PRIx64 "\n"
+	     "\t phys_addr    = 0x%016" PRIx64 "\n",
+	     search_start, search_end, static_cast<uint64_t>(len), static_cast<uint64_t>(alignment),
+	     phys_addr);
+	return OK;
+}
+
+int KYTY_SYSV_ABI KernelMemoryPoolReserve(void* addr_in, size_t len, size_t alignment, int flags,
+                                          void** addr_out) {
+	PRINT_NAME();
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	LOGF("\t addr_in   = 0x%016" PRIx64 "\n"
+	     "\t len       = 0x%016" PRIx64 "\n"
+	     "\t alignment = 0x%016" PRIx64 "\n"
+	     "\t flags     = 0x%08" PRIx32 "\n"
+	     "\t addr_out  = %p\n",
+	     reinterpret_cast<uint64_t>(addr_in), static_cast<uint64_t>(len),
+	     static_cast<uint64_t>(alignment), static_cast<uint32_t>(flags),
+	     static_cast<void*>(addr_out));
+
+	constexpr uint64_t POOL_RESERVE_ALIGNMENT = 0x200000;
+
+	if (addr_out == nullptr || len == 0 || !IsAligned(len, POOL_RESERVE_ALIGNMENT)) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	if (alignment != 0 &&
+	    (!std::has_single_bit(alignment) || !IsAligned(alignment, POOL_RESERVE_ALIGNMENT))) {
+		return KERNEL_ERROR_EINVAL;
+	}
+
+	void*      out_addr          = addr_in;
+	const auto reserve_alignment = (alignment != 0 ? alignment : POOL_RESERVE_ALIGNMENT);
+	const int  ret = KernelReserveVirtualRange(&out_addr, len, flags, reserve_alignment);
+	if (ret == OK) {
+		const auto           out_vaddr = reinterpret_cast<uint64_t>(out_addr);
+		VirtualRanges::Range reserved_range {};
+		if (!g_virtual_ranges->Query(out_vaddr, 0, &reserved_range) ||
+		    reserved_range.start != out_vaddr || reserved_range.size != len ||
+		    !IsReservedRangeType(reserved_range.type)) {
+			return KERNEL_ERROR_EBUSY;
+		}
+		if (!g_virtual_ranges->ReplaceSpan(out_vaddr, len, VirtualRangeType::Reserved, 0, 0, 0,
+		                                   VirtualRangeType::PoolReserved, reserved_range.name)) {
+			return KERNEL_ERROR_EBUSY;
+		}
+		*addr_out = out_addr;
+		LOGF("\t out_addr  = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(out_addr));
+	}
+
+	return ret;
+}
+
+int KYTY_SYSV_ABI KernelMemoryPoolCommit(void* addr, size_t len, int type, int prot, int flags) {
+	PRINT_NAME();
+	Common::StartupTrace::Scope trace_scope(Common::StartupTrace::Counter::MemPoolCommit, len);
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	LOGF("\t addr  = 0x%016" PRIx64 "\n"
+	     "\t len   = 0x%016" PRIx64 "\n"
+	     "\t type  = 0x%08" PRIx32 "\n"
+	     "\t prot  = 0x%08" PRIx32 "\n"
+	     "\t flags = 0x%08" PRIx32 "\n",
+	     reinterpret_cast<uint64_t>(addr), static_cast<uint64_t>(len), static_cast<uint32_t>(type),
+	     static_cast<uint32_t>(prot), static_cast<uint32_t>(flags));
+
+	constexpr uint64_t POOL_COMMIT_ALIGNMENT = 0x10000;
+	constexpr int      PROT_CPU_EXEC         = 0x04;
+
+	if (addr == nullptr || len == 0 || !IsAligned(len, POOL_COMMIT_ALIGNMENT) ||
+	    (prot & PROT_CPU_EXEC) != 0) {
+		return KERNEL_ERROR_EINVAL;
+	}
+
+	VirtualMemory::Mode mode     = VirtualMemory::Mode::NoAccess;
+	GpuAccessMode       gpu_mode = GpuAccessMode::NoAccess;
+	if (!DecodeMemoryProtection(prot, &mode, &gpu_mode)) {
+		return KERNEL_ERROR_EINVAL;
+	}
+
+	const auto vaddr = reinterpret_cast<uint64_t>(addr);
+
+	VirtualRanges::Range old_range {};
+	if (!g_virtual_ranges->Query(vaddr, 0, &old_range) ||
+	    old_range.type != VirtualRangeType::PoolReserved ||
+	    len > old_range.size - (vaddr - old_range.start)) {
+		return KERNEL_ERROR_EACCES;
+	}
+
+	std::vector<PooledMemory::Mapping> mappings;
+	if (!g_pooled_memory->Allocate(vaddr, len, gpu_mode, &mappings)) {
+		return KERNEL_ERROR_ENOMEM;
+	}
+
+	std::vector<PooledMemory::Mapping> mapped;
+	auto                               rollback = [&]() {
+		if (!UnmapPooledBackingTransactional(mapped, mode)) {
+			EXIT("failed to roll back pooled-memory backing maps\n");
+		}
+		GpuAccessMode rollback_gpu_mode = GpuAccessMode::NoAccess;
+		if (!g_pooled_memory->Release(vaddr, len, &rollback_gpu_mode)) {
+			EXIT("failed to release pooled-memory rollback allocation\n");
+		}
+	};
+
+	for (const auto& mapping: mappings) {
+		auto       failure_reason = GuestBackingStore::FailureReason::None;
+		const bool ok = g_guest_address_space->MapBacking(mapping.vaddr, mapping.size,
+		                                                  mapping.phys_addr, mode, &failure_reason);
+		if (!ok) {
+			LOGF_COLOR(Log::Color::Red, "\t pool backing map failed: %s\n",
+			           GuestBackingStore::GetFailureReasonName(failure_reason));
+			rollback();
+			return KERNEL_ERROR_ENOMEM;
+		}
+		mapped.push_back(mapping);
+	}
+
+	if (!g_virtual_ranges->ReplaceSpan(vaddr, len, VirtualRangeType::PoolReserved, 0, prot, type,
+	                                   VirtualRangeType::Pooled, old_range.name)) {
+		rollback();
+		return KERNEL_ERROR_EBUSY;
+	}
+
+	MapGpuRange(vaddr, len);
+
+	if (g_alloc_callback != nullptr) {
+		g_alloc_callback(vaddr, len);
+	}
+
+	g_memory_pool_committed.fetch_add(len, std::memory_order_relaxed);
+
+	return OK;
+}
+
+static int DecommitMemoryPoolRange(uint64_t vaddr, size_t len) {
+	VirtualRanges::Range old_range {};
+	if (!g_virtual_ranges->Query(vaddr, 0, &old_range)) {
+		return KERNEL_ERROR_EACCES;
+	}
+	const auto chunk_len = std::min<uint64_t>(len, old_range.size - (vaddr - old_range.start));
+	if (old_range.type == VirtualRangeType::PoolReserved) {
+		return chunk_len < len ? DecommitMemoryPoolRange(vaddr + chunk_len, len - chunk_len) : OK;
+	}
+	if (old_range.type != VirtualRangeType::Pooled) {
+		return KERNEL_ERROR_EACCES;
+	}
+	if (chunk_len < len) {
+		const int ret = DecommitMemoryPoolRange(vaddr, chunk_len);
+		return ret == OK ? DecommitMemoryPoolRange(vaddr + chunk_len, len - chunk_len) : ret;
+	}
+
+	std::vector<PooledMemory::Mapping> mappings;
+	if (!g_pooled_memory->Query(vaddr, len, &mappings)) {
+		return KERNEL_ERROR_EACCES;
+	}
+
+	VirtualMemory::Mode mode        = VirtualMemory::Mode::NoAccess;
+	GpuAccessMode       decoded_gpu = GpuAccessMode::NoAccess;
+	if (!DecodeMemoryProtection(old_range.protection, &mode, &decoded_gpu)) {
+		return KERNEL_ERROR_EACCES;
+	}
+	if (!UnmapPooledBackingTransactional(mappings, mode)) {
+		EXIT("pooled-memory backing transaction failed after GPU unmap: addr=0x%016" PRIx64
+		     " size=0x%016" PRIx64 "\n",
+		     vaddr, len);
+	}
+
+	GpuAccessMode gpu_mode = GpuAccessMode::NoAccess;
+	if (!g_pooled_memory->Release(vaddr, len, &gpu_mode)) {
+		EXIT("failed to release decommitted pooled-memory range\n");
+	}
+
+	g_virtual_ranges->Remove(vaddr, len);
+	g_virtual_ranges->Add(vaddr, len, 0, 0, 0, VirtualRangeType::PoolReserved, old_range.name);
+
+	if (g_free_callback != nullptr) {
+		g_free_callback(vaddr, len);
+	}
+
+	MemoryPoolSubtractCommitted(len);
+	return OK;
+}
+
+int KYTY_SYSV_ABI KernelMemoryPoolDecommit(void* addr, size_t len, int flags) {
+	PRINT_NAME();
+	Common::StartupTrace::Scope trace_scope(Common::StartupTrace::Counter::MemPoolDecommit, len);
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	LOGF("\t addr  = 0x%016" PRIx64 "\n"
+	     "\t len   = 0x%016" PRIx64 "\n"
+	     "\t flags = 0x%08" PRIx32 "\n",
+	     reinterpret_cast<uint64_t>(addr), static_cast<uint64_t>(len),
+	     static_cast<uint32_t>(flags));
+
+	constexpr uint64_t POOL_COMMIT_ALIGNMENT = 0x10000;
+
+	if (addr == nullptr || len == 0 || !IsAligned(len, POOL_COMMIT_ALIGNMENT)) {
+		return KERNEL_ERROR_EINVAL;
+	}
+
+	const auto vaddr = reinterpret_cast<uint64_t>(addr);
+	if (UINT64_MAX - vaddr < len) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	const auto end  = vaddr + len;
+	auto       scan = vaddr;
+	while (scan < end) {
+		VirtualRanges::Range scan_range {};
+		if (!g_virtual_ranges->Query(scan, 0, &scan_range) ||
+		    (scan_range.type != VirtualRangeType::Pooled &&
+		     scan_range.type != VirtualRangeType::PoolReserved)) {
+			return KERNEL_ERROR_EACCES;
+		}
+		const auto next = std::min(end, scan_range.start + scan_range.size);
+		if (next <= scan) {
+			return KERNEL_ERROR_EACCES;
+		}
+		scan = next;
+	}
+
+	UnmapGpuRange(vaddr, len);
+	return DecommitMemoryPoolRange(vaddr, len);
+}
+
+int KYTY_SYSV_ABI KernelMemoryPoolBatch(const KernelMemoryPoolBatchEntry* entries, int num_entries,
+                                        int* num_entries_out, int flags) {
+	PRINT_NAME();
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	if (entries == nullptr || num_entries < 0) {
+		return KERNEL_ERROR_EINVAL;
+	}
+
+	enum MemoryPoolOp {
+		POOL_OP_COMMIT       = 1,
+		POOL_OP_DECOMMIT     = 2,
+		POOL_OP_PROTECT      = 3,
+		POOL_OP_TYPE_PROTECT = 4,
+		POOL_OP_MOVE         = 5,
+	};
+
+	int processed = 0;
+	int result    = OK;
+
+	for (int i = 0; i < num_entries; i++, processed++) {
+		const auto& entry = entries[i];
+		switch (entry.op) {
+			case POOL_OP_COMMIT:
+				result = KernelMemoryPoolCommit(entry.commit.addr, entry.commit.len,
+				                                entry.commit.type, entry.commit.prot, entry.flags);
+				break;
+			case POOL_OP_DECOMMIT:
+				result =
+				    KernelMemoryPoolDecommit(entry.decommit.addr, entry.decommit.len, entry.flags);
+				break;
+			case POOL_OP_PROTECT:
+				result = KernelMprotect(entry.protect.addr, entry.protect.len, entry.protect.prot);
+				break;
+			case POOL_OP_TYPE_PROTECT:
+				result = KernelMtypeprotect(entry.type_protect.addr, entry.type_protect.len,
+				                            entry.type_protect.type, entry.type_protect.prot);
+				break;
+			case POOL_OP_MOVE:
+			default: result = KERNEL_ERROR_EINVAL; break;
+		}
+
+		if (result != OK) {
+			break;
+		}
+	}
+
+	if (num_entries_out != nullptr) {
+		*num_entries_out = processed;
+	}
+
+	(void)flags;
+	return result;
+}
+
+int KYTY_SYSV_ABI KernelMemoryPoolGetBlockStats(KernelMemoryPoolBlockStats* output,
+                                                size_t                      output_size) {
+	PRINT_NAME();
+
+	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
+
+	if (output == nullptr && output_size != 0) {
+		return KERNEL_ERROR_EFAULT;
+	}
+
+	KernelMemoryPoolBlockStats stats {};
+	constexpr uint64_t         BLOCK_SIZE = 0x10000;
+	const uint64_t             committed  = g_memory_pool_committed.load(std::memory_order_relaxed);
+	const uint64_t available = (g_pooled_memory != nullptr ? g_pooled_memory->Available() : 0);
+
+	stats.available_flushed_blocks = static_cast<int32_t>(available / BLOCK_SIZE);
+	stats.available_cached_blocks  = 0;
+	stats.allocated_flushed_blocks = static_cast<int32_t>(committed / BLOCK_SIZE);
+	stats.allocated_cached_blocks  = 0;
+
+	const auto copy_size = std::min(output_size, sizeof(stats));
+	if (copy_size != 0) {
+		std::memcpy(output, &stats, copy_size);
+	}
+
+	return OK;
+}
+
+// The performance panel (F2).
+DebugStats GetDebugStats() {
+	DebugStats stats;
+	stats.direct_total       = PhysicalMemory::Size();
+	stats.flexible_total     = FlexibleMemory::Size();
+	stats.pool_committed     = g_memory_pool_committed.load(std::memory_order_relaxed);
+	stats.page_entries_total = PAGE_TABLE_POOL_ENTRIES;
+	if (g_physical_memory != nullptr) {
+		Common::LockGuard lock(g_physical_memory->GetMutex());
+		for (const auto& [start, block]: g_physical_memory->GetPhysicalBlocks()) {
+			switch (block.kind) {
+				case PhysicalMemory::AllocationKind::Direct:
+					stats.direct_allocated += block.size;
+					break;
+				case PhysicalMemory::AllocationKind::Pooled:
+					stats.pooled_allocated += block.size;
+					break;
+				case PhysicalMemory::AllocationKind::Automatic:
+					stats.automatic_allocated += block.size;
+					break;
+			}
+		}
+		for (const auto& [vaddr_key, mapping]: g_physical_memory->GetMappings()) {
+			(void)vaddr_key;
+			stats.direct_mapped += mapping.map_size;
+		}
+	}
+	if (g_flexible_memory != nullptr) {
+		stats.flexible_used = stats.flexible_total - g_flexible_memory->Available();
+	}
+	if (g_virtual_ranges != nullptr) {
+		stats.cpu_page_entries = g_virtual_ranges->CountPageTableEntries(false);
+		stats.gpu_page_entries = g_virtual_ranges->CountPageTableEntries(true);
+	}
+	return stats;
+}
+
+} // namespace Libs::LibKernel::Memory
