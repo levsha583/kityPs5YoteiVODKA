@@ -341,3 +341,9 @@ ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND
   - `CPU-only`: `95,340.56 -> 93,005.49 ms` (**-2.4%**), `Total (avg)`: **-2.2%**, `Total (p50)`: **-1.1%**.
 - **Traced `SLOW_FRAME` Matched 3,000-4,000 Draws (`kyty-20261213-161841.log` [N=557, avgDraws=3,635, with SHADER_BENCH] vs `v12` `kyty-20261211-210408.log` [N=323, avgDraws=3,207]):**
   - Mean `66.58 ms` vs `66.97 ms` (**-0.39 ms** even with `SHADER_BENCH` + 428 more draws/frame); per-call wins across `commit` (`-34.2%`), `refresh_img` (`-36.5%`), `bindless` (`-19.3%`), `draw_ind` (`-13.0%`), `find_view` (`-12.9%`), `rebind_img` (`-10.1%`), `prep_today` (`-8.8%`), `draw_op` (`-7.3%`), `reads` (`-7.1%`), `find_buf` (`-5.2%`).
+
+### 2026-12-25 · Graphics pipeline reuse and frame pacing (0f90277)
+
+- BufferCache::CreateBuffer retains bounded forward growth. Preserve the original memory class, visibility barriers and exact-size fallback. Check copy waits and the 64/80 MiB caps before expanding coverage.
+- ShaderPrecompiler and PipelineCache::GetGraphicsPipelineAsync probe a bounded journal window on supported devices. Check both recorded and live stage identities, transfer each exact object at most once, and keep the ordinary path on misses. Job failures are read only after publication. No shader emitter change.
+- Compared ef757ff, a3b624e and 0f90277 on identical warm inputs. The later window transferred 188 objects in the first 2.5 s vs 29 for the middle window. Long graphics creations fell from 11 to 3 over the aligned 150 s. The maximum frame increased from 835.3 to 943.0 ms. Five selected Windows tests passed. See PERFORMANCE.md for limits and measurements. Repeat on independent routes, verify visuals and investigate join waits before widening the window.

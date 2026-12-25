@@ -848,6 +848,37 @@ struct PipelineCache::ProgramCache {
 		std::atomic<bool>                              done {false};
 	};
 
+	// A one-shot effect may never request its variant again after the worker finishes.
+	// The worker owns the snapshot until it returns. After publishing done, the GPU
+	// thread can take the permutation, so never access that member here.
+	static void RecordAsyncStage(ShaderPrecompiler& recorder, PendingVariantJob& job, uint64_t expected) {
+		PrecompileStageRecord record;
+		record.stage           = job.stage;
+		record.shader_hash     = job.shader_hash;
+		record.code            = std::move(job.code);
+		record.back_code       = std::move(job.back_code);
+		record.user_data       = std::move(job.user_data);
+		record.push_data_start = job.push_data_start;
+		record.specialization  = std::move(job.specialization);
+		record.spirv_hash      = job.spirv_hash;
+		record.revision        = ShaderPrecompiler::Revision();
+		if (record.stage == ShaderType::Pixel) {
+			record.pixel = job.pixel_input;
+			BuildStageStaticKey(record.pixel, record.static_key);
+		} else {
+			record.vertex = job.vertex_input;
+			BuildStageStaticKey(record.vertex, record.static_key);
+		}
+		AppendNativeRayTracingKey(record.stage, record.static_key);
+		const bool valid = record.Key() == expected &&
+		                   PrecompileCodeHash(record.code, record.back_code) == record.shader_hash;
+		if (Common::EnvRead::PerfLines()) {
+			std::fprintf(stderr, "GFX_ASYNC_DONE key=%016llx valid=%u compile_ms=%.3f module_ms=%.3f\n",
+			             static_cast<unsigned long long>(expected), valid ? 1u : 0u, job.compile_ms, job.module_ms);
+		}
+		if (valid) recorder.Record(record);
+	}
+
 	static void ReportAsyncVariants(uint64_t queued, uint64_t ready, uint64_t skipped, size_t pending) {
 		static std::atomic<int64_t> last_ms {0};
 		if (!Common::EnvRead::PerfLines()) return;
@@ -1212,6 +1243,9 @@ struct PipelineCache::ProgramCache {
 					}
 					pending_variants.erase(pending_it);
 					async_variant_ready++;
+					if (Common::EnvRead::PerfLines()) {
+						std::fprintf(stderr, "GFX_ASYNC_TAKEN key=%016llx\n", static_cast<unsigned long long>(variant_key));
+					}
 					ReportAsyncVariants(async_variant_queued, async_variant_ready, async_variant_skipped,
 					                    pending_variants.size());
 					const auto& permutation = entry->second.permutations.back();
@@ -1256,7 +1290,13 @@ struct PipelineCache::ProgramCache {
 				const auto* prof_ptr   = &profile;
 				const auto  vk_dev     = device;
 				const bool  want_hash  = precompiler != nullptr;
-				enqueue_async([job, prof_ptr, vk_dev, want_hash] {
+				static const bool record_async = [] {
+					const char* value = std::getenv("KYTY_PERF_RECORD_ASYNC_STAGES");
+					return value == nullptr || value[0] != '0';
+				}();
+				// PipelineCache joins the table workers before releasing the precompiler.
+				auto* recorder = record_async && precompile_key != 0 ? precompiler : nullptr;
+				enqueue_async([job, prof_ptr, vk_dev, want_hash, recorder, precompile_key] {
 					ShaderRecompiler::CompileOptions opts;
 					opts.stage              = job->stage;
 					opts.profile            = prof_ptr;
@@ -1306,6 +1346,7 @@ struct PipelineCache::ProgramCache {
 					    .handle         = {.id = 0, .module = module},
 					};
 					job->done.store(true, std::memory_order_release);
+					if (recorder != nullptr) RecordAsyncStage(*recorder, *job, precompile_key);
 				});
 				return {};
 			}
@@ -3579,12 +3620,13 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineAsync(
 	}
 	if (auto pending = m_table_pending.find(key); pending != m_table_pending.end()) {
 		auto& job = *pending->second;
-		if (!job.done.load(std::memory_order_acquire) || job.failed) {
-			if (job.failed && !job.failed_counted) {
+		const bool complete = job.done.load(std::memory_order_acquire);
+		if (!complete || job.failed) {
+			if (complete && job.failed && !job.failed_counted) {
 				job.failed_counted = true;
 				stats.failed++;
 			}
-			if (failed != nullptr) *failed = job.failed;
+			if (failed != nullptr) *failed = complete && job.failed;
 			stats.fallback++;
 			return nullptr;
 		}
@@ -3637,6 +3679,24 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineAsync(
 		job->precompile.vertex_input  = key.vertex_input;
 		job->precompile.static_params = key.static_params;
 		job->precompile.revision      = ShaderPrecompiler::Revision();
+		if (ps_active && job->vertex_count == 1 && m_precompiler->GraphicsResidentsEnabled()) {
+			const auto& v = m_program_cache->precompile_stages.at(programs.vertex[0].id);
+			const auto& p = m_program_cache->precompile_stages.at(programs.pixel.id);
+			const auto frame = DebugPresentCount().load(std::memory_order_relaxed);
+			auto ready = m_precompiler->TakeResidentGraphics(job->precompile, v.spirv_hash, p.spirv_hash,
+			    vertex_info[0].stage.program->shader_hash, ps_input_info->stage.program->shader_hash, frame);
+			if (ready) {
+				ready->last_used = frame;
+				auto pipelines_lock = Common::StallWatchdog::ContendedUniqueLock(
+				    m_pipelines_mutex, Common::StallWatchdog::Doing::PipelineCacheLock,
+				    Common::StallWatchdog::LockId::PipelineCache);
+				auto [iter, inserted] = m_graphics_pipelines.emplace(std::move(key), std::move(ready));
+				EXIT_IF(!inserted);
+				--stats.fallback;
+				++stats.draws;
+				return iter->second.get();
+			}
+		}
 	}
 	{
 		const auto pipelines_lock = Common::StallWatchdog::ContendedUniqueLock(
@@ -3651,7 +3711,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineAsync(
 		CreatePipelineInternal(m_graphics, *job->pipeline, job->rendering, job->vertex_input,
 		                       std::span<const ShaderVertexInputInfo>(job->vertex_info.data(), job->vertex_count),
 		                       job->ps_active ? &job->ps_input_info : nullptr, job->programs, job->static_params,
-		                       m_driver_cache);
+		                       m_driver_cache, true);
 		auto& made = *job->pipeline;
 		if (made.pipeline == nullptr || made.pipeline_layout == nullptr) {
 			// A background creation gives up where the GPU thread would exit (CreatePipelineInternal): what it left is
@@ -3764,7 +3824,24 @@ PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info,
 		ShaderDbgDumpInputInfo(input_info);
 	}
 
-	auto                   cached = std::make_unique<Pipeline>();
+	// The Vulkan driver cache still requires vkCreateComputePipelines at first use.
+	// Consume an exact, pre-created object before entering that synchronous path.
+	std::unique_ptr<Pipeline> cached;
+	if (m_precompiler != nullptr) {
+		const auto stage = m_program_cache->precompile_stages.find(compute_program.id);
+		if (stage != m_program_cache->precompile_stages.end()) {
+			cached = m_precompiler->TakeResidentCompute(stage->second.key, stage->second.spirv_hash,
+			                                             input_info.stage.program->shader_hash);
+		}
+	}
+	if (cached) {
+		cached->last_used = static_cast<uint32_t>(DebugPresentCount().load(std::memory_order_relaxed));
+		auto [iter, inserted] = m_compute_pipelines.emplace(compute_program.id, std::move(cached));
+		EXIT_IF(!inserted);
+		fast_slot = {compute_program.id, iter->second.get()};
+		return *iter->second;
+	}
+	cached = std::make_unique<Pipeline>();
 	ComputeFastFirstResult ff {};
 	if (m_fast_first_compute != nullptr) {
 		ff.allow_fast_first = m_fast_first_compute->CanAccept();

@@ -102,12 +102,72 @@ std::atomic<uint64_t>                     g_image_alloc_calls {0}, g_image_creat
 // Texture relocation: the size of every live VkDeviceMemory (vkFreeMemory is not given it) and the frees since start, so a
 // batch counts the blocks and bytes it gave back from the driver calls themselves.
 std::mutex                                g_memory_size_mutex;
-std::unordered_map<VkDeviceMemory, uint64_t> g_memory_sizes;
+struct MemoryRecord {
+	VkDeviceSize bytes = 0;
+	uint32_t     type = 0;
+	const char*  dedicated = "unknown";
+};
+std::unordered_map<VkDeviceMemory, MemoryRecord> g_memory_sizes;
 uint64_t                                  g_memory_frees = 0, g_memory_freed_bytes = 0;
 
 uint64_t NanosSince(std::chrono::steady_clock::time_point start) {
 	return static_cast<uint64_t>(
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+}
+
+// Only callbacks made synchronously inside the timed vmaCreateImage interval
+// contribute to the deltas. Other calls on this thread cancel at the snapshot.
+struct ImagePhase {
+	uint64_t ns = 0, calls = 0;
+};
+struct ImageDriverTimes {
+	ImagePhase requirements, bind, bind2, budget;
+};
+thread_local ImageDriverTimes t_image_driver;
+struct ImageDriverScope {
+	ImagePhase& phase;
+	std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+	~ImageDriverScope() {
+		phase.ns += NanosSince(start);
+		++phase.calls;
+	}
+};
+
+VKAPI_ATTR void VKAPI_CALL TimedImageRequirements(VkDevice device, VkImage image, VkMemoryRequirements* out) {
+	ImageDriverScope scope {t_image_driver.requirements};
+	VULKAN_HPP_DEFAULT_DISPATCHER.vkGetImageMemoryRequirements(device, image, out);
+}
+
+VKAPI_ATTR void VKAPI_CALL TimedImageRequirements2(VkDevice device, const VkImageMemoryRequirementsInfo2* info,
+                                                  VkMemoryRequirements2* out) {
+	ImageDriverScope scope {t_image_driver.requirements};
+	VULKAN_HPP_DEFAULT_DISPATCHER.vkGetImageMemoryRequirements2(device, info, out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL TimedImageBind(VkDevice device, VkImage image, VkDeviceMemory memory, VkDeviceSize offset) {
+	ImageDriverScope scope {t_image_driver.bind};
+	return VULKAN_HPP_DEFAULT_DISPATCHER.vkBindImageMemory(device, image, memory, offset);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL TimedImageBind2(VkDevice device, uint32_t count, const VkBindImageMemoryInfo* infos) {
+	ImageDriverScope scope {t_image_driver.bind2};
+	return VULKAN_HPP_DEFAULT_DISPATCHER.vkBindImageMemory2(device, count, infos);
+}
+
+VKAPI_ATTR void VKAPI_CALL TimedHeapProperties2(VkPhysicalDevice device, VkPhysicalDeviceMemoryProperties2* out) {
+	ImageDriverScope scope {t_image_driver.budget};
+	VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceMemoryProperties2(device, out);
+}
+
+// VMA's KHR function slots also serve the promoted core calls on Vulkan 1.3.
+// Leave missing functions unset for VMA's normal dynamic lookup.
+void InstallImageTimers(VmaVulkanFunctions& functions) {
+	const auto& api = VULKAN_HPP_DEFAULT_DISPATCHER;
+	if (api.vkGetImageMemoryRequirements) functions.vkGetImageMemoryRequirements = TimedImageRequirements;
+	if (api.vkGetImageMemoryRequirements2) functions.vkGetImageMemoryRequirements2KHR = TimedImageRequirements2;
+	if (api.vkBindImageMemory) functions.vkBindImageMemory = TimedImageBind;
+	if (api.vkBindImageMemory2) functions.vkBindImageMemory2KHR = TimedImageBind2;
+	if (api.vkGetPhysicalDeviceMemoryProperties2) functions.vkGetPhysicalDeviceMemoryProperties2KHR = TimedHeapProperties2;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL TimedCreateImage(VkDevice device, const VkImageCreateInfo* info,
@@ -139,18 +199,21 @@ VKAPI_ATTR VkResult VKAPI_CALL TimedAllocateMemory(VkDevice device, const VkMemo
 	c.alloc_bytes.fetch_add(info->allocationSize, std::memory_order_relaxed);
 	c.alloc_ns.fetch_add(ns, std::memory_order_relaxed);
 	if (info->allocationSize >= BigBytes) c.big_allocs.fetch_add(1, std::memory_order_relaxed);
-	if (Common::SlowFrame::Threshold() != 0u && ns >= 5'000'000u) {
-		// KYTY_TRACE_SLOW_FRAMES: which allocations stall (size, type, dedicated or a VMA block, which thread)
-		const auto* dedicated = static_cast<const VkMemoryDedicatedAllocateInfo*>(nullptr);
+	const bool trace = Common::SlowFrame::Threshold() != 0u;
+	const char* kind = "no";
+	if (trace) {
 		for (auto* next = static_cast<const VkBaseInStructure*>(info->pNext); next != nullptr; next = next->pNext) {
-			if (next->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
-				dedicated = reinterpret_cast<const VkMemoryDedicatedAllocateInfo*>(next);
-			}
+			if (next->sType != VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) continue;
+			const auto* dedicated = reinterpret_cast<const VkMemoryDedicatedAllocateInfo*>(next);
+			if (dedicated->buffer != VK_NULL_HANDLE) kind = "buffer";
+			else if (dedicated->image != VK_NULL_HANDLE) kind = "image";
+			break;
 		}
+	}
+	if (trace && ns >= 5'000'000u) {
 		std::fprintf(stderr, "SLOW_ALLOC MiB=%.1f ms=%.1f type=%u dedicated=%s exec=%d\n",
 		             static_cast<double>(info->allocationSize) / 1048576.0, static_cast<double>(ns) / 1e6,
-		             info->memoryTypeIndex,
-		             dedicated == nullptr ? "no" : dedicated->buffer != VK_NULL_HANDLE ? "buffer" : "image",
+		             info->memoryTypeIndex, kind,
 		             Common::SlowFrame::t_exec ? 1 : 0);
 	}
 	uint64_t max = c.alloc_max_ns.load(std::memory_order_relaxed);
@@ -158,25 +221,39 @@ VKAPI_ATTR VkResult VKAPI_CALL TimedAllocateMemory(VkDevice device, const VkMemo
 	}
 	if (result == VK_SUCCESS) {
 		std::lock_guard lock(g_memory_size_mutex);
-		g_memory_sizes[*memory] = info->allocationSize;
+		g_memory_sizes[*memory] = {info->allocationSize, info->memoryTypeIndex, kind};
 	}
 	return result;
 }
 
 VKAPI_ATTR void VKAPI_CALL TimedFreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* callbacks) {
 	const Common::SlowFrame::Scope slow_frame_scope(Common::SlowFrame::MemFree); // KYTY_TRACE_SLOW_FRAMES
+	// Detach before the driver can recycle the handle. Never hold the tracking
+	// mutex across Vulkan or logging. Publish freed-byte totals only on return.
+	MemoryRecord record;
+	{
+		std::lock_guard lock(g_memory_size_mutex);
+		if (const auto found = g_memory_sizes.find(memory); found != g_memory_sizes.end()) {
+			record = found->second;
+			g_memory_sizes.erase(found);
+		}
+	}
 	const auto start = std::chrono::steady_clock::now();
 	g_real_free(device, memory, callbacks);
-	auto& c = g_memory_calls;
-	c.frees.fetch_add(1, std::memory_order_relaxed);
-	c.free_ns.fetch_add(NanosSince(start), std::memory_order_relaxed);
+	const uint64_t ns = NanosSince(start);
+	g_memory_calls.frees.fetch_add(1, std::memory_order_relaxed);
+	g_memory_calls.free_ns.fetch_add(ns, std::memory_order_relaxed);
 	{
 		std::lock_guard lock(g_memory_size_mutex);
 		g_memory_frees++;
-		if (const auto found = g_memory_sizes.find(memory); found != g_memory_sizes.end()) {
-			g_memory_freed_bytes += found->second;
-			g_memory_sizes.erase(found);
-		}
+		g_memory_freed_bytes += record.bytes;
+	}
+	static thread_local bool sampled = false;
+	if (Common::SlowFrame::Threshold() != 0u && (!sampled || ns >= 5'000'000u)) {
+		std::fprintf(stderr, "DEVICE_FREE ms=%.3f bytes=%llu type=%u dedicated=%s exec=%d sample=%d\n",
+		             static_cast<double>(ns) / 1e6, static_cast<unsigned long long>(record.bytes),
+		             record.type, record.dedicated, Common::SlowFrame::t_exec ? 1 : 0, sampled ? 0 : 1);
+		sampled = true;
 	}
 }
 } // namespace
@@ -328,6 +405,7 @@ bool GraphicContext::CreateAllocator() {
 	if (Common::SlowFrame::Threshold() != 0u && VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateImage != nullptr) {
 		g_real_create_image = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateImage;
 		functions.vkCreateImage = TimedCreateImage;
+		InstallImageTimers(functions);
 	}
 	if (Common::EnvRead::PerfLines() && VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateBuffer != nullptr) {
 		g_real_create_buffer = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateBuffer;
@@ -618,6 +696,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		const bool trace = Common::SlowFrame::t_exec && Common::SlowFrame::Threshold() != 0u;
 		const auto before_alloc = t_alloc_ns, before_calls = t_allocs;
 		const auto before_create = t_native_image_ns, before_images = t_native_images;
+		const auto before_driver = trace ? t_image_driver : ImageDriverTimes {};
 		const uint64_t start = trace ? Common::SlowFrame::NowNs() : 0;
 		const auto result = [&] {
 			const Common::SlowFrame::Scope vma_scope(Common::SlowFrame::ImageVma);
@@ -626,6 +705,31 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			                   &native_image, &image.allocation, nullptr));
 		}();
 		const uint64_t elapsed = trace ? Common::SlowFrame::NowNs() - start : 0;
+		// Snapshot before the post-call budget query. Residual includes allocator
+		// bookkeeping, contention, scheduling and any uninstrumented driver calls.
+		static thread_local bool sampled = false;
+		if (trace && (!sampled || elapsed >= 5'000'000u)) {
+			const auto delta = [](ImagePhase end, ImagePhase begin) {
+				return ImagePhase {end.ns - begin.ns, end.calls - begin.calls};
+			};
+			const auto req = delta(t_image_driver.requirements, before_driver.requirements);
+			const auto bind1 = delta(t_image_driver.bind, before_driver.bind);
+			const auto bind2 = delta(t_image_driver.bind2, before_driver.bind2);
+			const ImagePhase bind {bind1.ns + bind2.ns, bind1.calls + bind2.calls};
+			const auto budget = delta(t_image_driver.budget, before_driver.budget);
+			const auto measured = req.ns + bind.ns + budget.ns + (t_native_image_ns - before_create) + (t_alloc_ns - before_alloc);
+			const double residual = (static_cast<double>(elapsed) - static_cast<double>(measured)) / 1e6;
+			std::fprintf(stderr, "IMAGE_DRIVER ms=%.3f req_ms=%.3f req_calls=%llu bind_ms=%.3f bind_calls=%llu "
+			                     "heap_ms=%.3f heap_calls=%llu residual_ms=%.3f sample=%d "
+			                     "bind1_ms=%.3f bind1_calls=%llu bind2_ms=%.3f bind2_calls=%llu\n",
+			             static_cast<double>(elapsed) / 1e6, static_cast<double>(req.ns) / 1e6,
+			             static_cast<unsigned long long>(req.calls), static_cast<double>(bind.ns) / 1e6,
+			             static_cast<unsigned long long>(bind.calls), static_cast<double>(budget.ns) / 1e6,
+			             static_cast<unsigned long long>(budget.calls), residual, sampled ? 0 : 1,
+			             static_cast<double>(bind1.ns) / 1e6, static_cast<unsigned long long>(bind1.calls),
+			             static_cast<double>(bind2.ns) / 1e6, static_cast<unsigned long long>(bind2.calls));
+			sampled = true;
+		}
 		if (elapsed >= 5'000'000u) {
 			// Sample after VMA returns, outside allocator locks and the timed call.
 			uint64_t usage = 0, budget = 0, blocks = 0, allocated = 0;

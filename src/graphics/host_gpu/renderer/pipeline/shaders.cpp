@@ -626,7 +626,32 @@ struct GplHasher {
 	[[nodiscard]] GplKey Finish() const noexcept { return {h1, h2}; }
 };
 
+// Only the worker holding table_mutex updates this state. Other workers never
+// wait for a probe. They can take the existing monolithic path immediately.
+struct GplTableProbe {
+	bool     checked = false;
+	bool     stopped = false;
+	uint32_t attempts = 0;
+	uint32_t linked = 0;
+	uint32_t consecutive_misses = 0;
+
+	void Finish(bool success, bool error, double ms) {
+		++attempts;
+		if (success) {
+			++linked;
+			consecutive_misses = 0;
+		} else {
+			++consecutive_misses;
+		}
+		// Even a cache hit can take time in the driver. Bound further work
+		// after one slow attempt, a driver error or a run of cache misses.
+		stopped = error || ms >= 8.0 || consecutive_misses >= 32;
+	}
+};
+
 struct GplCache {
+	std::mutex    table_mutex;
+	GplTableProbe table;
 	std::mutex                                                 mutex;
 	tracy::unordered_flat_map<GplKey, vk::Pipeline, GplKeyHash> vi_cache;
 	tracy::unordered_flat_map<GplKey, vk::Pipeline, GplKeyHash> pr_cache;
@@ -682,8 +707,10 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const ShaderPixelInputInfo*            ps_input_info,
                             const PipelineCache::GraphicsPrograms& programs,
                             const PipelineStaticParameters&        static_params,
-                            vk::PipelineCache                      driver_cache) {
-	const Common::ShaderCompileActivity::Scope compile_activity;
+                            vk::PipelineCache                      driver_cache, bool runtime_table,
+                            bool cache_only) {
+	const bool background = IsBackgroundCompileThread();
+	const Common::ShaderCompileActivity::Scope compile_activity(background ? "graphics_bg" : "graphics");
 	const auto& vs_input_info  = vertex_info.front();
 	const auto& vertex_program = programs.vertex[0];
 	const auto& pixel_program  = programs.pixel;
@@ -696,7 +723,6 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	// A background compile (shaderPrecompile.h) gives up where the GPU thread exits: what it created is destroyed
 	// (the caller destroys the layouts and pipeline left in `pipeline`). It checks the state first
 	// (GraphicsPipelineUnsupported); the driver calls can still fail.
-	const bool background = IsBackgroundCompileThread();
 	const bool mesh = vs_input_info.stage.program->stage == ShaderType::Mesh;
 	if (background && mesh && !graphics.mesh_shader_enabled) {
 		return;
@@ -1062,19 +1088,51 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	}
 	const auto create_begin = std::chrono::steady_clock::now();
 	bool       gpl_linked   = false;
-	if (graphics.gpl_enabled && !background && ps_active && !rect_list && !want_stats) {
-		static const bool gpl_lto = [] {
-			const char* v = std::getenv("KYTY_GPL_LTO");
-			return v != nullptr && v[0] != '\0' && v[0] != '0';
-		}();
+	// Table workers use the renderer's stable program IDs. Journal workers use
+	// temporary IDs (1..4) and must never populate the live GPL dictionaries.
+	static const bool table_gpl = [] {
+		const auto* value = std::getenv("KYTY_PERF_TABLE_GPL");
+		return value != nullptr && std::strcmp(value, "2") == 0;
+	}();
+	static const bool gpl_lto = [] {
+		const char* v = std::getenv("KYTY_GPL_LTO");
+		return v != nullptr && v[0] != '\0' && v[0] != '0';
+	}();
+	const bool eligible = !cache_only && graphics.gpl_enabled && ps_active && !rect_list && !want_stats;
+	const bool probe = background && runtime_table && table_gpl && eligible && !gpl_lto && driver_cache != nullptr;
+	std::unique_lock<std::mutex> table_lock;
+	if (probe) {
+		auto& gpl = GetGplCache();
+		table_lock = std::unique_lock<std::mutex>(gpl.table_mutex, std::try_to_lock);
+		if (table_lock && !gpl.table.checked) {
+			// VulkanWindow enables pipelineCreationCacheControl exactly when supported.
+			vk::PhysicalDeviceVulkan13Features features13 {};
+			vk::PhysicalDeviceFeatures2 features {};
+			features.pNext = &features13;
+			graphics.physical_device.getFeatures2(&features);
+			gpl.table.checked = true;
+			gpl.table.stopped = !features13.pipelineCreationCacheControl;
+			if (PerfEnabled()) std::fprintf(stderr, "GPL_PROBE supported=%d\n", int(!gpl.table.stopped));
+		}
+		if (table_lock && gpl.table.stopped) table_lock.unlock();
+	}
+	const bool use_gpl = runtime_table ? table_lock.owns_lock() : (eligible && !background);
+	if (use_gpl) {
 		const vk::PipelineCreateFlags lib_flags = vk::PipelineCreateFlagBits::eLibraryKHR |
 		    (gpl_lto ? vk::PipelineCreateFlagBits::eRetainLinkTimeOptimizationInfoEXT : vk::PipelineCreateFlags {});
 		auto& gpl = GetGplCache();
-		auto create_part = [&](vk::GraphicsPipelineCreateInfo& info) -> vk::Pipeline {
+		const char* probe_stage = "layout";
+		uint32_t    probe_calls = 0;
+		vk::Result  probe_result = vk::Result::eSuccess;
+		auto create_part = [&](const char* stage, vk::GraphicsPipelineCreateInfo& info) -> vk::Pipeline {
+			if (probe) {
+				probe_stage = stage;
+				++probe_calls;
+				info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
+			}
 			vk::Pipeline out = nullptr;
-			return graphics.device.createGraphicsPipelines(driver_cache, 1, &info, nullptr, &out) == vk::Result::eSuccess
-			           ? out
-			           : vk::Pipeline {};
+			probe_result = graphics.device.createGraphicsPipelines(driver_cache, 1, &info, nullptr, &out);
+			return probe_result == vk::Result::eSuccess ? out : vk::Pipeline {};
 		};
 		GplHasher layout_h;
 		layout_h.Mix(set_layout_count);
@@ -1161,7 +1219,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 				vk::GraphicsPipelineCreateInfo info {};
 				info.pNext = &lib_info; info.flags = lib_flags;
 				info.pVertexInputState = &vertex_input_info; info.pInputAssemblyState = &input_assembly; info.basePipelineIndex = -1;
-				return create_part(info);
+				return create_part("vi", info);
 			});
 			vi_ok = (vi_pipe != nullptr);
 		}
@@ -1191,7 +1249,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			info.pTessellationState = tessellation ? &tessellation_state : nullptr;
 			info.pViewportState = &viewport_state; info.pRasterizationState = &rasterizer;
 			info.pDynamicState = &pr_dyn_st; info.layout = gpl_layout; info.basePipelineIndex = -1;
-			return create_part(info);
+			return create_part("pr", info);
 		}) : nullptr;
 		// 3. Fragment Shader Library
 		std::array<vk::DynamicState, 11> fs_dyn {};
@@ -1226,7 +1284,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			info.stageCount = ps_active ? 1u : 0u; info.pStages = ps_active ? &ps_stage : nullptr;
 			info.pMultisampleState = &multisampling; info.pDepthStencilState = with_depth ? &depth_stencil_info : nullptr;
 			info.pDynamicState = &fs_dyn_st; info.layout = gpl_layout; info.basePipelineIndex = -1;
-			return create_part(info);
+			return create_part("fs", info);
 		}) : nullptr;
 
 		// 4. Fragment Output Library
@@ -1260,7 +1318,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			info.pNext = &lib_info; info.flags = lib_flags;
 			info.pMultisampleState = &multisampling; info.pColorBlendState = &color_blending;
 			info.pDynamicState = &fo_dyn_st; info.basePipelineIndex = -1;
-			return create_part(info);
+			return create_part("fo", info);
 		}) : nullptr;
 
 		// Fast-link the 4 cached library handles (LTO disabled on NVIDIA: fast-linked GPL runs at full speed)
@@ -1274,8 +1332,13 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			vk::PipelineLibraryCreateInfoKHR link_libs {}; link_libs.libraryCount = lib_count; link_libs.pLibraries = libs.data();
 			vk::GraphicsPipelineCreateInfo   link_info {};
 			link_info.pNext = &link_libs; if (gpl_lto) link_info.flags |= vk::PipelineCreateFlagBits::eLinkTimeOptimizationEXT; link_info.layout = pipeline.pipeline_layout; link_info.basePipelineIndex = -1;
+			if (probe) {
+				probe_stage = "link";
+				link_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
+			}
 			const auto link_t0 = std::chrono::steady_clock::now();
 			result = graphics.device.createGraphicsPipelines(driver_cache, 1, &link_info, nullptr, &pipeline.pipeline);
+			probe_result = result;
 			const auto link_us = static_cast<uint64_t>(
 			    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - link_t0).count());
 			if (result == vk::Result::eSuccess && pipeline.pipeline != nullptr) {
@@ -1311,10 +1374,29 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		} else {
 			gpl.fallbacks.fetch_add(1, std::memory_order_relaxed);
 		}
+		if (probe) {
+			const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - create_begin).count();
+			const bool error = !gpl_linked && probe_result != vk::Result::ePipelineCompileRequired;
+			auto& state = gpl.table;
+			state.Finish(gpl_linked, error, ms);
+			if (PerfEnabled() && (state.attempts <= 32 || state.attempts % 128 == 0 || state.stopped)) {
+				std::fprintf(stderr, "GPL_PROBE presented=%u attempts=%u hits=%u stage=%s calls=%u result=%d linked=%d ms=%.3f stopped=%d\n",
+				             DebugPresentCount().load(std::memory_order_relaxed), state.attempts, state.linked, probe_stage,
+				             probe_calls, int(probe_result), int(gpl_linked), ms, int(state.stopped));
+			}
+			table_lock.unlock();
+		}
 	}
 	if (!gpl_linked) {
+		if (cache_only) pipeline_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
 		result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info, nullptr,
 		                                                 &pipeline.pipeline);
+	}
+	if (cache_only && result != vk::Result::eSuccess) {
+		// A cold probe is expected. The caller owns the layouts even on failure.
+		pipeline.pipeline = nullptr;
+		destroy_rect_list_modules();
+		return;
 	}
 	// KYTY_TRACE_STARTUP: every graphics pipeline creation (GPU thread or background), 50 ms+ ones also as slow.
 	if (Common::StartupTrace::Enabled()) {
@@ -1401,7 +1483,8 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const ShaderComputeInputInfo& input_info,
                             vk::ShaderModule compute_module, vk::PipelineCache driver_cache,
                             ComputeFastFirstResult* fast_first) {
-	const Common::ShaderCompileActivity::Scope compile_activity;
+	const bool background = IsBackgroundCompileThread();
+	const Common::ShaderCompileActivity::Scope compile_activity(background ? "compute_bg" : "compute");
 	EXIT_IF(compute_module == nullptr);
 
 	vk::PipelineShaderStageCreateInfo                     comp_shader_stage_info {};
@@ -1419,7 +1502,6 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 	// A background compile (shaderPrecompile.h) gives up where the GPU thread exits (the caller destroys what
 	// `pipeline` holds then).
-	const bool background = IsBackgroundCompileThread();
 	std::vector<vk::DescriptorSetLayoutBinding> descriptor_bindings;
 	AddLayoutBindings(descriptor_bindings, *input_info.stage.program,
 	                  vk::ShaderStageFlagBits::eCompute);
@@ -1477,6 +1559,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	}
 	const auto create_begin = std::chrono::steady_clock::now();
 	const bool want_fast_first = (fast_first != nullptr && fast_first->allow_fast_first && !background);
+	const bool probe_only = background && fast_first != nullptr && fast_first->probe_only;
 	// Attribute foreground stalls to the actual Vulkan call. A successful
 	// fail-on-compile probe can still be slow. Keep PIPELINE_TIME unchanged.
 	static const bool trace_phases = [] {
@@ -1507,7 +1590,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	}
 	if (!pb_loaded) {
 		bool warm_hit = false;
-		if (driver_cache != nullptr && (want_fast_first || (graphics.pipeline_binary_enabled && pb_key_ok))) {
+		if (driver_cache != nullptr && (probe_only || want_fast_first || (graphics.pipeline_binary_enabled && pb_key_ok))) {
 			vk::ComputePipelineCreateInfo probe = info;
 			probe.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
 			const auto pr = graphics.device.createComputePipelines(driver_cache, 1, &probe, nullptr, &pipeline.pipeline);
@@ -1519,6 +1602,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 				if (fast_first != nullptr) fast_first->cache_hit = true;
 			}
 		}
+		if (!warm_hit && probe_only) return; // caller destroys unused layouts
 		if (!warm_hit && want_fast_first) {
 			vk::ComputePipelineCreateInfo fast_info = info;
 			fast_info.flags |= vk::PipelineCreateFlagBits::eDisableOptimization;
@@ -1600,7 +1684,7 @@ vk::Pipeline CreateComputeOptimizedPipelineBackground(GraphicContext& graphics,
                                                       uint64_t shader_hash,
                                                       vk::PipelineCache driver_cache) {
 	if (compute_module == nullptr || pipeline_layout == nullptr) return nullptr;
-	const Common::ShaderCompileActivity::Scope compile_activity;
+	const Common::ShaderCompileActivity::Scope compile_activity("optimized_bg");
 	vk::PipelineShaderStageCreateInfo                     stage_info {};
 	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size {};
 	stage_info.stage  = vk::ShaderStageFlagBits::eCompute;
@@ -1703,6 +1787,7 @@ void DestroyGraphicsPipelineLibraryCache(GraphicContext& graphics) {
 	gpl.fs_cache.clear();
 	gpl.fo_cache.clear();
 	gpl.layout_cache.clear();
+	gpl.table = {}; // Table workers have already joined.
 }
 
 } // namespace Libs::Graphics

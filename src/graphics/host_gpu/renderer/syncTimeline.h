@@ -83,6 +83,9 @@ void MarkPriorityThread();
 void NoteOpenFlush();
 void NoteCaller(uint64_t return_address);
 
+// Slow-frame attribution without the full per-request timeline or guest memory comparisons.
+void ReportSlowFence(const MasterSemaphore* owner, uint64_t tick, uint64_t current, uint64_t known, uint64_t ns, uint64_t start_ns);
+
 // The site of the waits in this scope (an outer tag wins).
 class SiteScope {
 public:

@@ -81,6 +81,12 @@ private:
 	uint64_t                               m_end  = 0;
 	std::unordered_map<uint64_t, Frame>    m_index;
 	std::unordered_map<uint64_t, Frame>    m_plans; // program -> the frame carrying its plan
+	// One verified plan payload, consumed once by Load. Indexed frames are append-only
+	// and offsets are unique within this ReuseDisk. All access is under m_mutex.
+	uint64_t              m_plan_offset = 0;
+	std::vector<uint32_t> m_plan_payload;
+	uint64_t              m_pair_hits = 0;
+	uint64_t              m_loads = 0;
 };
 
 } // namespace Libs::Graphics

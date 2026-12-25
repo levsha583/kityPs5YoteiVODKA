@@ -67,7 +67,7 @@ constexpr size_t WATCHES_RESERVE_CHUNK   = 0x1000;
 } // namespace
 
 Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
-               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, bool prefer_host)
+               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, bool prefer_host, uint64_t reserve_bytes)
     : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(usage), m_cpu_address(cpu_address),
       m_size(size) {
 	KYTY_PROFILER_FUNCTION();
@@ -133,6 +133,26 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	}
 	if (graphics.memory_priority_ext_enabled && usage == MemoryUsage::DeviceLocal) {
 		allocation_info.priority = 1.0f;
+	}
+	// Try spare capacity within the budget and allocation class. On failure
+	// retry the exact original size, including the normal pool fallback.
+	const bool pooled_spare = size < small_bda_suballoc && reserve_bytes <= small_bda_suballoc - size;
+	const bool dedicated_spare = bda_flag != 0 && size < BigBufferBytes && reserve_bytes < BigBufferBytes - size;
+	if (result != vk::Result::eSuccess && reserve_bytes != 0 && !allow_bar_alloc && with_bda &&
+	    usage == MemoryUsage::DeviceLocal && (pooled_spare || dedicated_spare)) {
+		buffer_info.size = size + reserve_bytes;
+		auto spare = allocation_info;
+		// A dedicated allocation must never use the custom suballocation pool.
+		if (bda_flag == 0 && graphics.device_buffer_pool != nullptr) {
+			spare = {};
+			spare.flags = allocation_info.flags;
+			spare.pool = graphics.device_buffer_pool;
+			spare.priority = allocation_info.priority;
+		}
+		result = static_cast<vk::Result>(vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
+		                                                 &spare, &native_buffer, &m_allocation, &allocation_result));
+		if (result == vk::Result::eSuccess) m_capacity = size + reserve_bytes;
+		buffer_info.size = size;
 	}
 	if (result != vk::Result::eSuccess && usage == MemoryUsage::DeviceLocal && bda_flag == 0 &&
 	    graphics.device_buffer_pool != nullptr) {
@@ -306,6 +326,15 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, GuestDirec
 	m_coherent = true;
 }
 
+Buffer::Buffer(GrowTag, Buffer& source, uint64_t size)
+    : m_graphics(source.m_graphics), m_scheduler(source.m_scheduler), m_usage(source.m_usage),
+      m_cpu_address(source.m_cpu_address), m_device_address(source.m_device_address), m_buffer(source.m_buffer),
+      m_size(size), m_capacity(source.m_capacity), m_coherent(source.m_coherent) {
+	EXIT_IF(source.is_deleted || source.IsDirect() || !source.Mapped().empty() || source.m_allocation == nullptr ||
+	        source.m_usage != MemoryUsage::DeviceLocal || size <= source.Size() || size > source.Capacity());
+	m_allocation = std::exchange(source.m_allocation, nullptr);
+}
+
 Buffer::~Buffer() {
 	if (m_direct_memory != nullptr) {
 		CommandRecorder::DrainBeforeDestroy(); // (as below)
@@ -313,7 +342,7 @@ Buffer::~Buffer() {
 		if (m_owns_direct_memory) m_graphics->device.freeMemory(m_direct_memory, nullptr);
 		return;
 	}
-	if (m_buffer != nullptr) {
+	if (m_buffer != nullptr && m_allocation != nullptr) {
 		// A command in the ring may still name this buffer (VMA does not go through the
 		// dispatcher's destroy functions).
 		CommandRecorder::DrainBeforeDestroy();
@@ -364,6 +393,15 @@ vk::BufferMemoryBarrier Buffer::Barrier(uint64_t offset, uint64_t size, vk::Acce
 	barrier.offset              = offset;
 	barrier.size                = size;
 	return barrier;
+}
+
+void Buffer::PreservePrefix(CommandBuffer& command, uint64_t bytes) const {
+	// Preserve ordering across the registry change even without a transfer.
+	command.EndRendering();
+	const auto access = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	const auto barrier = Barrier(0, bytes, access, access);
+	command.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eAllCommands,
+	                                 vk::DependencyFlags {}, 0, nullptr, 1, &barrier, 0, nullptr);
 }
 
 void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t source_offset,

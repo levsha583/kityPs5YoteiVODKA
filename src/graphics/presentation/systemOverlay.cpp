@@ -1117,7 +1117,7 @@ struct SystemOverlay::Impl {
 	void DrawShaderBadge(vk::Extent2D frame_extent, Clock::time_point now, bool loading_screen) {
 		const auto progress = GetPrecompileProgress();
 		const bool precompiling = ShaderPrecompiler::Enabled() && progress.started && !progress.done && progress.queued != 0;
-		const bool show_label = !loading_screen && (precompiling || Common::ShaderCompileActivity::Visible(now));
+		const bool show_label = Common::ShaderCompileActivity::ShowLabel(now, loading_screen, precompiling);
 		if (!precompiling && !show_label) return;
 
 		const float  s      = static_cast<float>(frame_extent.height) / 1080.0f;

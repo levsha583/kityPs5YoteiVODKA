@@ -1,3 +1,4 @@
+#include "common/shaderCompileActivity.h"
 #include "common/shaderBench.h" // KYTY_TRACE_SHADER_BENCH (diagnostic)
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
 #include "common/assert.h"
@@ -1252,6 +1253,7 @@ static void TraceFrameTime(uint32_t frame) {
 	const auto  ms   = std::chrono::duration<double, std::milli>(now - last).count();
 	last             = now;
 	std::fprintf(stderr, "FRAMETIME frame=%u ms=%.1f\n", frame, ms);
+	Common::ShaderCompileActivity::TraceFrame(frame, now);
 	if (frame == 1 && Common::EnvRead::PerfLines()) {
 		if (auto count = Common::StartupTrace::ReadProcessPageFaultCount()) {
 			g_frame1_faults.store(*count, std::memory_order_release);

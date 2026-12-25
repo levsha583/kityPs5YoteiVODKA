@@ -90,6 +90,10 @@ void Initialize(const std::function<void()>& prepare_guest) {
 	}
 	auto& presenter = (pre != nullptr) ? *pre : WindowInit(width, height);
 	g_renderer      = &presenter.Renderer();
+	// Offline compilation only needs the host renderer and its pipeline cache.
+	// GuestGpu starts the execution thread and the driver maps guest memory.
+	if (Config::PrecompileOnly()) return;
+
 	// VideoOutInit starts the thread that can present a blank frame before the guest opens VideoOut.
 	g_renderer->GetPipelineCache().StartBackgroundCompiles(prepare_guest);
 	auto& video_out = VideoOut::VideoOutInit(width, height, presenter);
@@ -101,9 +105,11 @@ void Initialize(const std::function<void()>& prepare_guest) {
 
 void Shutdown() {
 	EXIT_IF(g_renderer == nullptr);
-	g_renderer->ShutdownGpu();
-	Gen5Driver::ReleaseDmem();
-	VideoOut::VideoOutShutdown();
+	if (!Config::PrecompileOnly()) {
+		g_renderer->ShutdownGpu();
+		Gen5Driver::ReleaseDmem();
+		VideoOut::VideoOutShutdown();
+	}
 	WindowShutdown();
 	g_renderer = nullptr;
 }

@@ -1,6 +1,8 @@
 #include "graphics/host_gpu/renderer/syncTimeline.h"
 
 #include "common/envRead.h"
+#include "common/slowFrame.h"
+#include "common/stallWatchdog.h"
 #include "graphics/host_gpu/renderer/debugSample.h"
 #include "kernel/memory.h"
 
@@ -324,8 +326,21 @@ void NoteCaller(uint64_t address) {
 	t_open   = false;
 }
 
+void ReportSlowFence(const MasterSemaphore* owner, uint64_t tick, uint64_t current, uint64_t known, uint64_t ns, uint64_t start_ns) {
+	if (!Common::SlowFrame::t_exec || Common::SlowFrame::Threshold() == 0u) return;
+	const bool joined = owner == Common::SlowFrame::t_join_owner && tick == Common::SlowFrame::t_join_tick;
+	const auto reason = static_cast<uint32_t>(PerfCurrentReason());
+	std::fprintf(stderr, "SLOW_GPU_FENCE presented=%u ms=%.3f site=%s reason=%s tick=%llu current=%llu known=%llu join=%d start_ns=%llu duration_ns=%llu worker=%u\n",
+	             DebugPresentCount().load(std::memory_order_relaxed), static_cast<double>(ns) / 1e6,
+	             kSiteNames[static_cast<uint32_t>(t_site)], kReasonNames[reason],
+	             static_cast<unsigned long long>(tick), static_cast<unsigned long long>(current),
+	             static_cast<unsigned long long>(known), joined ? 1 : 0, static_cast<unsigned long long>(start_ns),
+	             static_cast<unsigned long long>(ns), Common::StallWatchdog::CurrentThreadId());
+}
+
 SiteScope::SiteScope(Site site) {
-	if (!Enabled() || t_site != Site::None) return;
+	if (t_site != Site::None) return;
+	if (!Enabled() && !(Common::SlowFrame::t_exec && Common::SlowFrame::Threshold() != 0u)) return;
 	t_site = site;
 	m_set  = true;
 }

@@ -64,7 +64,14 @@ public:
 	// prefer_host: a MemoryUsage::Stream buffer lives in host memory (like Upload) instead of
 	// device memory, which on a discrete GPU is write-combined resizable-BAR memory (BufferCache stream ring).
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
-	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, bool prefer_host = false);
+	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size, bool prefer_host = false,
+	       uint64_t reserve_bytes = 0);
+	// A new registry slot can take over an unmapped allocation. The old slot
+	// keeps its original bounds and handle until its normal deferred erasure.
+	struct GrowTag {};
+	Buffer(GrowTag, Buffer& source, uint64_t size);
+	void PreservePrefix(CommandBuffer& command, uint64_t bytes) const;
+	[[nodiscard]] uint64_t Capacity() const noexcept { return m_capacity; }
 	~Buffer();
 	KYTY_CLASS_NO_COPY(Buffer);
 
@@ -121,6 +128,7 @@ private:
 	vk::DeviceMemory              m_direct_memory = nullptr; // KYTY_PERF_DIRECT_RANGES: imported guest memory
 	bool                          m_owns_direct_memory = true; // false: a view (GuestDirectTag::shared_memory)
 	uint64_t                      m_size;
+	uint64_t                      m_capacity = m_size;
 	bool                          m_coherent = false;
 	std::span<uint8_t>            m_mapped;
 };

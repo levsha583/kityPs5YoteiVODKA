@@ -715,6 +715,14 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 }
 
 void CommandScheduler::FlushFor(SubmitReason reason) {
+	// Only the two idle-GPU periodic paths in NoteGpuCommandBatched. No
+	// speculative work on latency-sensitive interrupts or busy-GPU bounds.
+	if ((reason == SubmitReason::Periodic || reason == SubmitReason::PeriodicLate) &&
+	    &m_context.GetCommandScheduler() == this) {
+		m_context.GetBufferCache().PrefetchPeriodicReadbacks();
+	} else if (reason == SubmitReason::IdleEarly && &m_context.GetCommandScheduler() == this) {
+		m_context.GetBufferCache().PrefetchSrtReadbacks();
+	}
 	m_submit_reason = reason;
 	Flush();
 }
@@ -727,6 +735,16 @@ void CommandScheduler::NoteGpuCommand() {
 // Called before each draw/dispatch is recorded; m_commands_since_submit counts it, so `count - 1` draws/dispatches are
 // already in the open buffer.
 void CommandScheduler::NoteGpuCommandBatched() {
+	// Give the GPU a chance to retire a burst of large buffer replacements.
+	// Use the normal submit path. Never flush inside a join or wait for retirement.
+	if (&m_context.GetCommandScheduler() == this && m_context.GetBufferCache().JoinSubmitDue() &&
+	    !m_in_pre_submit_hook && m_context.GetBufferCache().TakeJoinSubmit()) {
+		const auto tick = CurrentTick();
+		m_context.GetBufferCache().ReportJoinBudget("submit", tick);
+		FlushFor(SubmitReason::Other);
+		m_context.GetBufferCache().ReportJoinBudget("sent", tick);
+		return;
+	}
 	const auto count = ++m_commands_since_submit;
 	if (count == 1 && !m_batch_idle_armed && m_last_submit_reason == SubmitReason::Other) {
 		// The buffer's first draw/dispatch after a slice end, wait or flip: did the GPU run dry before it?

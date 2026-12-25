@@ -290,6 +290,13 @@ public:
 	// (Also a PipelineCache table compile worker, KYTY_PERF_TABLE_ASYNC, before it creates the pipeline of a queued draw:
 	// it waits there instead of the GPU thread.)
 	bool BeforeCompile(uint64_t key);
+	// Only a new program ID can take a pipeline. Existing fast-slot pointers never move.
+	std::unique_ptr<PipelineCache::Pipeline> TakeResidentCompute(uint64_t key, uint64_t spirv_hash, uint64_t shader_hash);
+	// Only for the execution thread's first asynchronous lookup of a full key.
+	[[nodiscard]] bool GraphicsResidentsEnabled() const { return m_graphics_residents; }
+	std::unique_ptr<PipelineCache::Pipeline> TakeResidentGraphics(
+	    const PrecompileGraphicsRecord& record, uint64_t vs_spirv, uint64_t ps_spirv,
+	    uint64_t vs_hash, uint64_t ps_hash, uint32_t frame);
 
 	// The shader reuse (GPU thread). The first use of a program: the resource plan of a stored translation of
 	// it (false: none; the GPU thread translates). Every stored plan of the program is released either way.
@@ -333,6 +340,7 @@ private:
 		// The shader reuse: `key` is a recorded graphics stage no recorded pipeline uses; the job compiles it for
 		// the reuse store only (after every other job, not in m_job_index).
 		bool     stage_only  = false;
+		bool     resident    = false; // cache-only probe from the reuse disk
 	};
 	// A recorded graphics stage: compiled by the first job that needs it, its module destroyed after the last one.
 	struct Stage {
@@ -373,6 +381,18 @@ private:
 	bool CompileModule(const PrecompileStageRecord& record, uint64_t key, bool need_module, vk::ShaderModule& module,
 	                   ShaderRecompiler::IR::CompiledShaderInfo& info, size_t& spirv_words);
 	void Compile(const PrecompileStageRecord& record, uint64_t key, bool warm);
+	void ProbeResidentCompute(const PrecompileStageRecord& record, uint64_t key);
+	void DestroyResidentCompute(PipelineCache::Pipeline& pipeline);
+	struct ResidentCompute {
+		uint64_t spirv_hash;
+		uint64_t shader_hash;
+		std::unique_ptr<PipelineCache::Pipeline> pipeline;
+	};
+	void ProbeResidentGraphics(const PrecompileGraphicsRecord& record, Job& job);
+	bool m_graphics_residents = false; // immutable after construction
+	std::unordered_map<uint64_t, std::unique_ptr<PipelineCache::Pipeline>> m_graphics_ready; // m_mutex
+	bool m_resident_enabled = false;
+	std::unordered_map<uint64_t, ResidentCompute> m_resident_compute; // protected by m_mutex
 	// The shader reuse (workers). `any_size`: wanted also with the store at its budget.
 	[[nodiscard]] bool ReuseWanted(uint64_t key, bool any_size = false) const;
 	[[nodiscard]] bool ReusePlanWanted(uint64_t program) const;

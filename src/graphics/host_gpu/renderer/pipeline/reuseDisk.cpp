@@ -958,7 +958,24 @@ bool ReuseDisk::Load(uint64_t key, std::vector<uint32_t>& spirv, IR::CompiledSha
 	{
 		std::lock_guard lock(m_mutex);
 		const auto      found = m_index.find(key);
-		if (found == m_index.end() || !ReadPayload(found->second, payload)) return false;
+		if (found == m_index.end()) return false;
+		const auto& frame = found->second;
+		if (m_plan_offset == frame.offset && m_plan_payload.size() == frame.words) {
+			payload.swap(m_plan_payload);
+			m_plan_offset = 0;
+			++m_pair_hits;
+		} else if (!ReadPayload(frame, payload)) {
+			return false;
+		}
+		++m_loads;
+		static const bool trace = [] {
+			const char* value = std::getenv("KYTY_TRACE_SLOW_FRAMES");
+			return value != nullptr && std::strtoul(value, nullptr, 10) != 0;
+		}();
+		if (trace && (m_loads == 1 || m_loads % 128 == 0)) {
+			std::fprintf(stderr, "REUSE_DISK_PAIR loads=%llu hits=%llu\n",
+			             static_cast<unsigned long long>(m_loads), static_cast<unsigned long long>(m_pair_hits));
+		}
 	}
 	Payload parts;
 	if (!SplitPayload(payload, parts) || parts.spirv.empty()) return false;
@@ -969,15 +986,28 @@ bool ReuseDisk::Load(uint64_t key, std::vector<uint32_t>& spirv, IR::CompiledSha
 }
 
 bool ReuseDisk::LoadPlan(uint64_t program, IR::ResourcePlan& plan) {
+	uint64_t              offset = 0;
 	std::vector<uint32_t> payload;
 	{
 		std::lock_guard lock(m_mutex);
 		const auto      found = m_plans.find(program);
 		if (found == m_plans.end() || !ReadPayload(found->second, payload)) return false;
+		offset = found->second.offset;
 	}
 	Payload parts;
-	if (!SplitPayload(payload, parts) || parts.plan.empty()) return false;
-	return DeserializePlan(parts.plan, plan);
+	if (!SplitPayload(payload, parts) || parts.plan.empty() || !DeserializePlan(parts.plan, plan)) return false;
+	// TakeReusedPlan often precedes TakeReusedCompile for the very same compressed
+	// frame. Leave identity, specialization and key checks at both call sites intact.
+	static const bool pair = [] {
+		const char* value = std::getenv("KYTY_PERF_REUSE_DISK_PAIR");
+		return (value == nullptr || value[0] != '0') && ShaderReuseDiskMode() == 1;
+	}();
+	if (pair && payload.capacity() <= (2u << 20u) / sizeof(uint32_t)) {
+		std::lock_guard lock(m_mutex);
+		m_plan_offset = offset;
+		m_plan_payload.swap(payload);
+	}
+	return true;
 }
 
 void ReuseDisk::Store(uint64_t key, uint64_t program, std::span<const uint32_t> spirv, const IR::CompiledShaderInfo& info,

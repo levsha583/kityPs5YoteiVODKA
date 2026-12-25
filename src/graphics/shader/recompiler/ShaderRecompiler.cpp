@@ -761,7 +761,7 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
 }
 
 TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileOptions& options) {
-	const Common::ShaderCompileActivity::Scope compile_activity;
+	const Common::ShaderCompileActivity::Scope compile_activity("translate");
 	EXIT_IF(decoded.instructions.empty());
 	if (decoded.has_swap_pc) {
 		for (const auto& inst: decoded.instructions) {
@@ -958,7 +958,7 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 CompileResult CompileProgram(TranslateResult translated, const CompileOptions& options,
                              const IR::ResourceSpecialization& specialization,
                              uint32_t push_data_start_dword) {
-	const Common::ShaderCompileActivity::Scope compile_activity;
+	const Common::ShaderCompileActivity::Scope compile_activity("compile");
 	const auto emit_begin = std::chrono::steady_clock::now();
 	// KYTY_TRACE_STARTUP: the prepare steps of a slow compile (STARTUP_SLOW_COMPILE prepare=spec/plan/strip/half/dce/elide).
 	const bool startup_trace = Common::StartupTrace::Enabled();

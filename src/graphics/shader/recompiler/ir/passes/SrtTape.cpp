@@ -4,6 +4,7 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "common/shaderEnv.h"
+#include "common/slowFrame.h"
 
 #include <algorithm>
 #include <atomic>
@@ -668,7 +669,8 @@ std::shared_ptr<SrtTape> BuildSrtTape(const ResourcePlan& plan) {
 		// The GPU thread's (slot 0) memos; other slots size theirs on first use (AcquireMemo).
 		tape->memo[0][0].assign(tape->nodes.size(), {});
 		tape->memo[0][1].assign(tape->nodes.size(), {});
-		if (SrtClassTrace()) ClassifySrtReads(*tape);
+		// Slow copies need the CPU/shader class at the call site, without timing every tape read.
+		if (SrtClassTrace() || Common::SlowFrame::Threshold() != 0u) ClassifySrtReads(*tape);
 		built.fetch_add(1);
 		if (tape->has_indirect) built_indirect.fetch_add(1);
 	} else if (fallback[static_cast<size_t>(reason)].fetch_add(1) < 8u) {

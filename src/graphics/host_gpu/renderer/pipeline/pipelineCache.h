@@ -440,11 +440,13 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const ShaderPixelInputInfo*            ps_input_info,
                             const PipelineCache::GraphicsPrograms& programs,
                             const PipelineStaticParameters&        static_params,
-                            vk::PipelineCache                      driver_cache);
+                            vk::PipelineCache                      driver_cache, bool runtime_table = false,
+                            bool cache_only = false);
 struct ComputeFastFirstResult {
 	bool allow_fast_first = false;
 	bool used_fast_first  = false;
 	bool cache_hit        = false;
+	bool probe_only       = false; // optional warm-up: never fall through to a full compile
 };
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderComputeInputInfo& input_info,

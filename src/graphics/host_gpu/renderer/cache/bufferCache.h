@@ -371,7 +371,13 @@ public:
 	void                      VerifyBdaWrittenPage(uint64_t page_address, uint64_t first_frame, uint64_t last_frame);
 	void               RunGarbageCollector();
 	// v16-eager-dma-prefetch: issue async GPU DMA readbacks for dirty hot-read windows before submit flush.
-	bool               PrefetchEagerReadbacks() { return IssueEagerReadbacks(false); }
+	bool               PrefetchEagerReadbacks() { return IssueEagerReadbacks(EagerPass::Slice); }
+	void               PrefetchPeriodicReadbacks();
+	void               PrefetchSrtReadbacks();
+	// Only the renderer calls this at its normal pre-draw/pre-dispatch boundary.
+	[[nodiscard]] bool JoinSubmitDue() const noexcept { return m_join_bytes >= JoinSubmitThreshold; }
+	[[nodiscard]] bool TakeJoinSubmit();
+	void ReportJoinBudget(const char* phase, uint64_t tick, uint64_t bytes = 0, uint64_t create_ns = 0) const;
 	// Bytes of cached guest-memory buffers (KYTY_TRACE_PERF memory split).
 	[[nodiscard]] uint64_t UsedMemory() const noexcept { return m_total_used_memory; }
 	// Bytes of cached guest-memory buffers (KYTY_TRACE_PERF buffers=): unlike UsedMemory(), which the collector
@@ -686,7 +692,7 @@ private:
 	void Unregister(BufferId id);
 	template <bool insert>
 	void ChangeRegister(BufferId id);
-	void DeleteBuffer(BufferId id);
+	void DeleteBuffer(BufferId id, bool joined = false);
 	// Who asked for a synchronization (an image source and a sized request outside the region pass are not batched).
 	enum class UploadCaller : uint8_t { Other, Obtain, BdaRange, Image, Region };
 	[[nodiscard]] bool SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
@@ -811,7 +817,8 @@ private:
 	[[nodiscard]] bool SyncBufferFromWrittenImage(Buffer& buffer, uint64_t vaddr, uint64_t size, bool* found_image = nullptr);
 	// Synchronous downloads publish before returning; asynchronous callers wait before reuse.
 	template <bool async>
-	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size,
+	                                        uint64_t request = 0, uint64_t request_size = 0);
 
 	// Eager readback: 64 KiB windows the CPU keeps reading after GPU writes ("hot")
 	// are copied back asynchronously after each processed submission. When the copy has been
@@ -823,6 +830,7 @@ private:
 		uint32_t hits       = 0;
 		uint64_t last_use   = 0;
 		uint64_t generation = 0;
+		uint64_t srt_tick   = 0; // last small SRT read, not a completion signal
 	};
 	struct EagerReadback {
 		uint64_t                          start      = 0;
@@ -838,7 +846,8 @@ private:
 	void        RecordHotRead(uint64_t vaddr);
 	void        BumpHotGeneration(uint64_t vaddr, uint64_t size);
 	void        ApplyEagerReadbacks(uint64_t vaddr, uint64_t size, bool wait);
-	bool        IssueEagerReadbacks(bool advance_clock = true);
+	enum class EagerPass { Collector, Slice, Periodic, Srt };
+	bool        IssueEagerReadbacks(EagerPass pass);
 	bool        m_in_eager_readbacks = false;
 	// KYTY_TRACE_SYNC_TIMELINE: write tick and GPU-dirty bytes of what the running reader request needs.
 	void        NoteSyncTimelineNeed(uint64_t vaddr, uint64_t size);
@@ -1176,6 +1185,11 @@ private:
 	};
 	GranuleTickTable m_granule_ticks;
 	tracy::unordered_flat_map<uint64_t, uint64_t> m_buffer_ready_tick;
+	// Logical bytes of large replacements created and retired in one recording.
+	// A subsequent submit starts a new tick even if no more joins occur.
+	static constexpr uint64_t JoinSubmitThreshold = 384ull << 20u;
+	uint64_t m_join_tick = 0, m_join_bytes = 0;
+	std::atomic<uint64_t> m_deferred_join_bytes {0};
 	uint64_t                   m_hot_clock = 0;
 };
 

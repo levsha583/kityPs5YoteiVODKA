@@ -104,7 +104,9 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	}
 	const auto block_start = std::chrono::steady_clock::now();
 	// KYTY_TRACE_SYNC_TIMELINE: a wait that blocks, attributed to its thread, site and reader.
-	SyncTimeline::WaitScope timeline(SyncTimeline::Site::None, tick, CurrentTick(), KnownGpuTick());
+	const auto current = CurrentTick();
+	const auto known = KnownGpuTick();
+	SyncTimeline::WaitScope timeline(SyncTimeline::Site::None, tick, current, known);
 
 	vk::SemaphoreWaitInfo wait_info {};
 	wait_info.semaphoreCount = 1;
@@ -139,6 +141,10 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	}
 	const QuerySite site(2);
 	RefreshNow();
+	if (blocked_ns >= 5'000'000u) {
+		const auto start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(block_start.time_since_epoch()).count();
+		SyncTimeline::ReportSlowFence(this, tick, current, known, blocked_ns, static_cast<uint64_t>(start_ns));
+	}
 }
 
 } // namespace Libs::Graphics

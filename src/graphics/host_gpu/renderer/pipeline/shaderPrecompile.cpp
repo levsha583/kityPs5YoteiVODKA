@@ -1781,12 +1781,12 @@ static bool ShaderReuseOnDemand();
 // Every variant still needs its full journal key, input state and specialization.
 static constexpr size_t ComputeReplayLimit = 64;
 
-static std::unordered_set<uint64_t> ComputeReplayHashes(const char* name = "KYTY_COMPUTE_REPLAY_HASHES") {
+static std::unordered_set<uint64_t> ComputeReplayHashes(const char* name = "KYTY_COMPUTE_REPLAY_HASHES", size_t limit = ComputeReplayLimit) {
 	const char* value = std::getenv(name);
 	std::unordered_set<uint64_t> hashes;
 	if (value == nullptr) return hashes;
 	std::string_view list(value);
-	if (list.size() > ComputeReplayLimit * 17 - 1) return {};
+	if (list.size() > limit * 17 - 1) return {};
 	while (!list.empty()) {
 		const auto token = list.substr(0, list.find(','));
 		if (token.size() != 16) return {};
@@ -1799,6 +1799,16 @@ static std::unordered_set<uint64_t> ComputeReplayHashes(const char* name = "KYTY
 		if (list.size() == token.size() + 1) return {};
 		list.remove_prefix(token.size() + 1);
 	}
+	return hashes;
+}
+
+static const auto& ReplayKeys() {
+	static const auto keys = ComputeReplayHashes("KYTY_COMPUTE_REPLAY_KEYS");
+	return keys;
+}
+
+static const auto& ReplayShaders() {
+	static const auto hashes = ComputeReplayHashes();
 	return hashes;
 }
 
@@ -1818,7 +1828,11 @@ ShaderPrecompiler::ShaderPrecompiler(GraphicContext& graphics, vk::PipelineCache
 	std::vector<Job>  compute_jobs;
 	std::vector<Job>  graphics_jobs;
 	std::vector<Job>  stage_jobs;
-	if (ShaderReuseEnabled() && ShaderReuseDiskMode() != 0) {
+	// Exact offline replay also primes translations for the next process. Keep
+	// RAM reuse disabled so ordinary warm jobs are still skipped at load.
+	const auto& replay = ReplayShaders();
+	const bool offline_replay = Config::PrecompileOnly() && !replay.empty() && !ReplayKeys().empty();
+	if ((ShaderReuseEnabled() || offline_replay) && ShaderReuseDiskMode() != 0) {
 		auto path = m_journal_path;
 		auto name = path.filename().string();
 		if (const auto at = name.find(".classes"); at != std::string::npos) name.resize(at);
@@ -1833,7 +1847,6 @@ ShaderPrecompiler::ShaderPrecompiler(GraphicContext& graphics, vk::PipelineCache
 	// Read-only overlay from the same title and shader mode. Do this after primary
 	// journal repair and before taking pointers into m_compute_records. Do not add
 	// donor keys to m_recorded: a real dispatch can still record them normally.
-	const auto replay = ComputeReplayHashes();
 	if (!replay.empty()) {
 		// Keep the original budget for short lists. Reserve one slot per requested
 		// hash so an early shader with many variants cannot exhaust a long list.
@@ -1841,7 +1854,7 @@ ShaderPrecompiler::ShaderPrecompiler(GraphicContext& graphics, vk::PipelineCache
 		// An invalid nonempty list must not broaden the selection to every permutation.
 		const char* key_list = std::getenv("KYTY_COMPUTE_REPLAY_KEYS");
 		const bool exact = key_list != nullptr && *key_list != '\0';
-		const auto keys = ComputeReplayHashes("KYTY_COMPUTE_REPLAY_KEYS");
+		const auto& keys = ReplayKeys();
 		const size_t limit = exact ? keys.size() : (replay.size() <= 32 ? 32 : ComputeReplayLimit);
 		if (exact && keys.empty()) std::fprintf(stderr, "COMPUTE_REPLAY_KEYS invalid=1\n");
 		std::unordered_set<uint64_t> covered;
@@ -1902,14 +1915,126 @@ ShaderPrecompiler::ShaderPrecompiler(GraphicContext& graphics, vk::PipelineCache
 			             keys.size(), existing + added, keys.size() - existing - added);
 		}
 	}
+	// Opt in with a private trace shortlist. A shader hash only selects candidates.
+	// Probe only entries already in both caches. Never expand the offline replay.
+	constexpr size_t resident_limit = 96;
+	// Explicit larger shortlists can cover up to 128 distinct hashes. Retain the
+	// old job budget for smaller lists and when coverage is switched off.
+	const auto requested = ComputeReplayHashes("KYTY_COMPUTE_RESIDENT_HASHES", 128);
+	if (!requested.empty() && replay.empty() && !Config::PrecompileOnly() && m_warm != nullptr &&
+	    m_driver_cache != nullptr && m_disk != nullptr && ShaderReuseDiskMode() == 1 && ShaderReuseOnDemand() &&
+	    !m_graphics.pipeline_binary_enabled && !m_graphics.pipeline_stats_enabled &&
+	    !Common::ShaderEnv::Read("KYTY_DIAG_SPIRV_REPLACE")) {
+		vk::PhysicalDeviceVulkan13Features features13 {};
+		vk::PhysicalDeviceFeatures2 features {};
+		features.pNext = &features13;
+		m_graphics.physical_device.getFeatures2(&features);
+		// The shortlist names shaders, but the journal contains one job per
+		// specialization. Reserve a first hit for each eligible hash before
+		// admitting additional variants in journal order. LoadCompute already
+		// deduplicated full keys. These pointers are used before the sort below.
+		const char* coverage_value = std::getenv("KYTY_COMPUTE_RESIDENT_COVERAGE");
+		const bool coverage = coverage_value == nullptr || coverage_value[0] != '0';
+		constexpr size_t variant_allowance = 16;
+		// Journal order can put a measured stall beyond the regular variant
+		// budget. Keep the original selection intact and admit up to eight
+		// explicit extra keys, subject to exactly the same eligibility checks.
+		constexpr size_t pin_limit = 8;
+		const auto pins = ComputeReplayHashes("KYTY_COMPUTE_RESIDENT_KEYS", pin_limit);
+		std::array<Job*, pin_limit> pinned {};
+		size_t pin_count = 0;
+		std::unordered_set<uint64_t> covered;
+		std::array<Job*, resident_limit> variants {};
+		size_t deferred = 0;
+		size_t selected = 0;
+		for (auto& job: compute_jobs) {
+			if (!features13.pipelineCreationCacheControl || (!coverage && selected == resident_limit)) break;
+			const auto& record = m_compute_records[job.record];
+			if (job.state != JobState::Dropped || !requested.contains(record.shader_hash) || skipped.contains(job.key) ||
+			    record.stage != ShaderType::Compute || record.revision != Revision() || record.spirv_hash == 0 ||
+			    !m_warm->Contains(job.key, false) || !m_disk->Contains(job.key) ||
+			    PrecompileCodeHash(record.code, record.back_code) != record.shader_hash) continue;
+			if (!covered.insert(record.shader_hash).second && coverage) {
+				if (deferred < variants.size()) variants[deferred++] = &job;
+				if (pin_count < pinned.size() && pins.contains(job.key)) pinned[pin_count++] = &job;
+				continue;
+			}
+			job.resident = true;
+			job.state = JobState::Queued;
+			++selected;
+		}
+		// Preserve the old 96-job budget for smaller sets. For dense
+		// shortlists allow at most 16 variants beyond the distinct hashes.
+		const size_t budget = std::max(resident_limit, covered.size() + variant_allowance);
+		for (size_t i = 0; i < deferred && selected < budget; ++i) {
+			variants[i]->resident = true;
+			variants[i]->state = JobState::Queued;
+			++selected;
+		}
+		const size_t ordinary = selected;
+		for (size_t i = 0; i < pin_count; ++i) {
+			auto& job = *pinned[i];
+			if (job.resident) continue;
+			job.resident = true;
+			job.state = JobState::Queued;
+			++selected;
+		}
+		if (!pins.empty()) {
+			std::fprintf(stderr, "COMPUTE_RESIDENT_KEYS requested=%zu added=%zu\n", pins.size(), selected - ordinary);
+		}
+		m_resident_enabled = selected != 0;
+		std::fprintf(stderr, "COMPUTE_RESIDENT requested=%zu selected=%zu distinct=%zu variants=%zu coverage=%d\n",
+		             requested.size(), selected, covered.size(), selected - covered.size(), int(coverage));
+	}
 	std::ranges::stable_sort(compute_jobs, [&](const Job& a, const Job& b) {
 		return m_compute_records[a.record].code.size() > m_compute_records[b.record].code.size();
 	});
 	if (GraphicsEnabled()) {
 		LoadGraphics(skipped, graphics_jobs, stage_jobs);
+		// Bounded tracing experiment. Journal order is a prediction only.
+		// Probe a later window after normal work, never during offline replay.
+		const char* enabled = std::getenv("KYTY_PERF_GRAPHICS_RESIDENT");
+		const bool want = enabled ? std::strcmp(enabled, "1") == 0 :
+		                  (Common::EnvRead::PerfLines() && m_resident_enabled);
+		if (want && replay.empty() && !Config::PrecompileOnly() && m_warm && m_driver_cache != nullptr &&
+		    m_disk && ShaderReuseEnabled() && ShaderReuseDiskMode() == 1 && ShaderReuseOnDemand() &&
+		    !m_graphics.pipeline_binary_enabled && !m_graphics.pipeline_stats_enabled &&
+		    !Common::ShaderEnv::Read("KYTY_DIAG_SPIRV_REPLACE")) {
+			vk::PhysicalDeviceVulkan13Features f13 {};
+			vk::PhysicalDeviceFeatures2 features {};
+			features.pNext = &f13;
+			m_graphics.physical_device.getFeatures2(&features);
+			const size_t count = std::min<size_t>(448, graphics_jobs.size());
+			// Center near the third quartile, rounded to a 64-record block.
+			// Clamp for short journals. This only affects speculative selection.
+			const size_t center = graphics_jobs.size() - graphics_jobs.size() / 4;
+			const size_t first = std::min(graphics_jobs.size() - count, ((center - count / 2 + 32) / 64) * 64);
+			size_t selected = 0;
+			for (size_t i = first; f13.pipelineCreationCacheControl && i < first + count; ++i) {
+				auto& job = graphics_jobs[i];
+				const auto& r = m_graphics_records[job.record];
+				if (job.state != JobState::Dropped || r.revision != Revision() || !r.pixel ||
+				    r.vertex[1] || r.vertex[2] || r.static_params.topology == vk::PrimitiveTopology::ePatchList ||
+				    skipped.contains(job.key) || !m_warm->Contains(job.key, true)) continue;
+				const auto valid = [&](uint64_t k, bool pixel) {
+					if (!k || skipped.contains(k) || !m_disk->Contains(k)) return false;
+					const auto& s = m_stages.at(k).record;
+					const bool type = pixel ? s.stage == ShaderType::Pixel :
+					                  (s.stage == ShaderType::Vertex || s.stage == ShaderType::Mesh);
+					return type && s.revision == Revision() && s.spirv_hash && !s.code.empty() &&
+					       PrecompileCodeHash(s.code, s.back_code) == s.shader_hash;
+				};
+				if (!valid(r.vertex[0], false) || !valid(r.pixel, true)) continue;
+				job.resident = true;
+				job.state = JobState::Queued;
+				++selected;
+			}
+			m_graphics_residents = selected != 0;
+			std::fprintf(stderr, "GFX_RESIDENT first=%zu count=%zu selected=%zu\n", first, count, selected);
+		}
 	}
 	// The null share journal: the records are fixed now (m_stages is node-based).
-	const bool seed_disk = m_disk != nullptr && ShaderReuseDiskMode() == 1 && ShaderReuseOnDemand();
+	const bool seed_disk = !offline_replay && m_disk != nullptr && ShaderReuseDiskMode() == 1 && ShaderReuseOnDemand();
 	for (const auto& record: m_compute_records) {
 		m_early_known_hashes.insert(record.shader_hash);
 		const uint64_t program = ProgramKey(RecordIdentity(record));
@@ -1940,6 +2065,11 @@ ShaderPrecompiler::ShaderPrecompiler(GraphicContext& graphics, vk::PipelineCache
 		const auto& job = take_compute ? compute_jobs[compute++] : graphics_jobs[graphics_job++];
 		m_job_index.emplace(job.key, m_jobs.size());
 		m_jobs.push_back(job);
+	}
+	if (m_graphics_residents) {
+		std::stable_partition(m_jobs.begin(), m_jobs.end(), [](const Job& j) { return !j.graphics || !j.resident; });
+		m_job_index.clear();
+		for (size_t i = 0; i < m_jobs.size(); ++i) m_job_index.emplace(m_jobs[i].key, i);
 	}
 	// The stage-only jobs: after the jobs of the recorded pipelines (their gain is surer). Not in m_job_index: the
 	// GPU thread waits (BeforeCompile) for pipeline and compute jobs only; a stage it needs first it compiles itself.
@@ -2063,6 +2193,17 @@ ShaderPrecompiler::~ShaderPrecompiler() {
 	std::vector<vk::ShaderModule> modules;
 	std::lock_guard               lock(m_mutex);
 	g_quick_exit_target = nullptr;
+	for (auto& [key, entry]: m_resident_compute) {
+		DestroyResidentCompute(*entry.pipeline);
+	}
+	m_resident_compute.clear();
+	for (const auto& entry: m_graphics_ready) {
+		const auto& p = *entry.second;
+		m_graphics.device.destroyPipeline(p.pipeline, nullptr);
+		m_graphics.device.destroyPipelineLayout(p.pipeline_layout, nullptr);
+		m_graphics.device.destroyDescriptorSetLayout(p.descriptor_set_layout, nullptr);
+	}
+	m_graphics_ready.clear();
 	if (m_journal != nullptr) {
 		std::fclose(m_journal);
 		m_journal = nullptr;
@@ -2290,6 +2431,9 @@ void ShaderPrecompiler::LoadGraphics(const std::unordered_set<uint64_t>& skipped
 		job.graphics   = true;
 		job.stage_only = true;
 		stage_jobs.push_back(job);
+		if (Common::EnvRead::PerfLines()) {
+			std::fprintf(stderr, "GFX_STAGE_QUEUED key=%016llx\n", static_cast<unsigned long long>(key));
+		}
 	}
 	g_reuse.stage_only_queued.fetch_add(stage_jobs.size(), std::memory_order_relaxed);
 	// A file whose header does not match (another record layout or version): none of its records is read.
@@ -2412,8 +2556,12 @@ void ShaderPrecompiler::Worker(uint32_t index) {
 		LowerCurrentThreadPriority();
 		if (job->stage_only) {
 			CompileStageOnly(job->key);
+		} else if (job->graphics && job->resident) {
+			ProbeResidentGraphics(m_graphics_records[job->record], *job);
 		} else if (job->graphics) {
 			CompileGraphics(*job);
+		} else if (job->resident) {
+			ProbeResidentCompute(m_compute_records[job->record], job->key);
 		} else {
 			Compile(m_compute_records[job->record], job->key, job->warm);
 		}
@@ -2421,7 +2569,7 @@ void ShaderPrecompiler::Worker(uint32_t index) {
 			std::lock_guard lock(m_mutex);
 			job->state = JobState::Done;
 			m_inflight.erase(job->key);
-			if (job->graphics && !job->stage_only) ReleaseStagesLocked(m_graphics_records[job->record], unused);
+			if (job->graphics && !job->stage_only && !job->resident) ReleaseStagesLocked(m_graphics_records[job->record], unused);
 			if (!m_quitting) WriteInflightLocked();
 		}
 		g_progress.finished.fetch_add(1, std::memory_order_relaxed);
@@ -2531,7 +2679,9 @@ bool ShaderPrecompiler::CompileModule(const PrecompileStageRecord& record, uint6
 	// The shader reuse disk: the permutation's translation from an earlier start, used instead of
 	// translating, unless the program's resource plan is still wanted (that needs the translation; project step Z2).
 	// A disk entry whose SPIR-V is not the one the GPU thread recorded for this build is not trusted.
-	const int                                disk_mode = m_disk != nullptr ? ShaderReuseDiskMode() : 0;
+	const bool disk_allowed = reuse || (record.stage == ShaderType::Compute && ReplayKeys().contains(key) &&
+	                                    ReplayShaders().contains(record.shader_hash));
+	const int disk_mode = m_disk != nullptr && disk_allowed ? ShaderReuseDiskMode() : 0;
 	std::vector<uint32_t>                    disk_spirv;
 	ShaderRecompiler::IR::CompiledShaderInfo disk_info;
 	double                                   disk_translate_ms = 0.0;
@@ -2683,7 +2833,7 @@ bool ShaderPrecompiler::CompileModule(const PrecompileStageRecord& record, uint6
 		             static_cast<unsigned long long>(record.shader_hash), StageName(record.stage),
 		             HexKey(record.Key()).c_str());
 		std::fflush(stderr);
-		if (record.stage == ShaderType::Compute && ComputeReplayHashes().contains(record.shader_hash)) return false;
+		if (record.stage == ShaderType::Compute && ReplayShaders().contains(record.shader_hash)) return false;
 	}
 	// KYTY_TRACE_SPIRV_ALL_DIR=<dir> (diagnostic): every module made here too, named as the GPU thread's ProgramCache
 	// names its own (<stage>_<hash>_<SPIR-V hash>.spv), so two --precompile-only runs compare their SPIR-V by file name
@@ -2756,13 +2906,162 @@ bool ShaderPrecompiler::CompileModule(const PrecompileStageRecord& record, uint6
 	return true;
 }
 
+void ShaderPrecompiler::DestroyResidentCompute(PipelineCache::Pipeline& pipeline) {
+	m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
+	m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+	m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+}
+
+// Speculative graphics work owns its own modules. It never changes the
+// normal stage users, stage-only jobs, reuse store or the on-disk warm list.
+void ShaderPrecompiler::ProbeResidentGraphics(const PrecompileGraphicsRecord& r, Job& job) {
+	const auto& v = m_stages.at(r.vertex[0]).record;
+	const auto& p = m_stages.at(r.pixel).record;
+	ShaderRecompiler::IR::CompiledShaderInfo vi, pi;
+	const auto load = [&](uint64_t key, const PrecompileStageRecord& stage,
+	                      ShaderRecompiler::IR::CompiledShaderInfo& info) -> vk::ShaderModule {
+		std::vector<uint32_t> code;
+		double translate_ms = 0, compile_ms = 0;
+		if (!m_disk->Load(key, code, info, translate_ms, compile_ms) || code.empty() ||
+		    info.stage != stage.stage || info.shader_hash != stage.shader_hash ||
+		    XXH3_64bits(code.data(), code.size() * sizeof(uint32_t)) != stage.spirv_hash) return nullptr;
+		return TryCompileSPV(code, m_graphics.device);
+	};
+	const auto vertex = load(r.vertex[0], v, vi);
+	if (vertex == nullptr) return;
+	const auto pixel = load(r.pixel, p, pi);
+	if (pixel == nullptr) {
+		m_graphics.device.destroyShaderModule(vertex, nullptr);
+		return;
+	}
+	const ShaderRecompiler::IR::ResourceSnapshot resources {};
+	auto vs = v.vertex;
+	auto ps = p.pixel;
+	vs.stage = {.program = &vi, .resources = &resources};
+	ps.stage = {.program = &pi, .resources = &resources};
+	const auto stages = std::span<const ShaderVertexInputInfo>(&vs, 1);
+	PipelineCache::GraphicsPrograms programs {};
+	programs.vertex[0] = {.id = 1, .module = vertex};
+	programs.pixel = {.id = 4, .module = pixel};
+	auto made = std::make_unique<PipelineCache::Pipeline>();
+	bool skip;
+	{
+		std::lock_guard lock(m_mutex);
+		skip = m_stop || m_quitting || job.skip_create;
+	}
+	if (!skip && !GraphicsPipelineUnsupported(m_graphics, r.rendering, r.vertex_input, stages, &ps, r.static_params)) {
+		// Never wait on this speculative job from a draw. The worker discards
+		// a late result when BeforeCompile has handed the key to the renderer.
+		CreatePipelineInternal(m_graphics, *made, r.rendering, r.vertex_input, stages, &ps, programs,
+		                       r.static_params, m_driver_cache, false, true);
+	}
+	m_graphics.device.destroyShaderModule(pixel, nullptr);
+	m_graphics.device.destroyShaderModule(vertex, nullptr);
+	const bool valid = made->pipeline != nullptr && made->pipeline_layout != nullptr;
+	if (valid) {
+		std::lock_guard lock(m_mutex);
+		if (!m_stop && !m_quitting && !job.skip_create) m_graphics_ready.try_emplace(job.key, std::move(made));
+	}
+	if (Common::EnvRead::PerfLines()) {
+		std::fprintf(stderr, "GFX_RESIDENT probe=%d index=%u\n", int(!made), job.record);
+	}
+	if (made) {
+		m_graphics.device.destroyPipeline(made->pipeline, nullptr);
+		m_graphics.device.destroyPipelineLayout(made->pipeline_layout, nullptr);
+		m_graphics.device.destroyDescriptorSetLayout(made->descriptor_set_layout, nullptr);
+	}
+}
+
+std::unique_ptr<PipelineCache::Pipeline> ShaderPrecompiler::TakeResidentGraphics(
+    const PrecompileGraphicsRecord& r, uint64_t vs_spirv, uint64_t ps_spirv,
+    uint64_t vs_hash, uint64_t ps_hash, uint32_t frame) {
+	if (!m_graphics_residents || r.vertex[1] || r.vertex[2] || !r.pixel) return {};
+	const auto key = r.Key();
+	const auto it = m_job_index.find(key);
+	if (it == m_job_index.end()) return {};
+	const auto& job = m_jobs[it->second];
+	if (!job.graphics) return {};
+	const auto& stored = m_graphics_records[job.record];
+	if (r.vertex != stored.vertex || r.pixel != stored.pixel || r.revision != stored.revision ||
+	    !(r.rendering == stored.rendering) || !(r.vertex_input == stored.vertex_input) ||
+	    !(r.static_params == stored.static_params)) return {};
+	std::unique_ptr<PipelineCache::Pipeline> result;
+	if (job.resident) {
+		const auto& v = m_stages.at(r.vertex[0]).record;
+		const auto& p = m_stages.at(r.pixel).record;
+		if (v.spirv_hash == vs_spirv && p.spirv_hash == ps_spirv && v.shader_hash == vs_hash && p.shader_hash == ps_hash) {
+			std::lock_guard lock(m_mutex);
+			if (auto ready = m_graphics_ready.find(key); ready != m_graphics_ready.end()) {
+				result = std::move(ready->second);
+				m_graphics_ready.erase(ready);
+			}
+		}
+	}
+	if (Common::EnvRead::PerfLines()) {
+		std::fprintf(stderr, "GFX_RESIDENT lookup=%u index=%u selected=%d taken=%d\n",
+		             frame, job.record, int(job.resident), int(bool(result)));
+	}
+	return result;
+}
+
+void ShaderPrecompiler::ProbeResidentCompute(const PrecompileStageRecord& record, uint64_t key) {
+	std::vector<uint32_t> spirv;
+	ShaderRecompiler::IR::CompiledShaderInfo program;
+	double translate_ms = 0, compile_ms = 0;
+	if (!m_disk->Load(key, spirv, program, translate_ms, compile_ms) || spirv.empty() ||
+	    program.stage != ShaderType::Compute || program.shader_hash != record.shader_hash ||
+	    XXH3_64bits(spirv.data(), spirv.size() * sizeof(uint32_t)) != record.spirv_hash) return;
+	if (m_graphics.bindless_layout == nullptr &&
+	    std::ranges::any_of(program.info.images, &ShaderRecompiler::IR::ImageResource::bindless)) return;
+	const auto module = TryCompileSPV(spirv, m_graphics.device);
+	if (module == nullptr) return;
+
+	ShaderComputeInputInfo input = record.compute;
+	const ShaderRecompiler::IR::ResourceSnapshot resources {};
+	input.stage = {.program = &program, .resources = &resources};
+	auto pipeline = std::make_unique<PipelineCache::Pipeline>();
+	ComputeFastFirstResult probe {};
+	probe.probe_only = true;
+	CreatePipelineInternal(m_graphics, *pipeline, input, module, m_driver_cache, &probe);
+	m_graphics.device.destroyShaderModule(module, nullptr);
+	const bool ready = probe.cache_hit && pipeline->pipeline != nullptr && pipeline->pipeline_layout != nullptr;
+	if (Common::EnvRead::PerfLines()) {
+		std::fprintf(stderr, "COMPUTE_RESIDENT probe=%d cs=0x%016llx key=%s\n", int(ready),
+		             static_cast<unsigned long long>(record.shader_hash), HexKey(key).c_str());
+	}
+	if (ready) {
+		std::lock_guard lock(m_mutex);
+		if (!m_stop && !m_quitting && !m_resident_compute.contains(key)) {
+			m_resident_compute.emplace(key, ResidentCompute {record.spirv_hash, record.shader_hash, std::move(pipeline)});
+			return;
+		}
+	}
+	DestroyResidentCompute(*pipeline);
+}
+
+std::unique_ptr<PipelineCache::Pipeline> ShaderPrecompiler::TakeResidentCompute(
+    uint64_t key, uint64_t spirv_hash, uint64_t shader_hash) {
+	if (!m_resident_enabled) return {};
+	std::lock_guard lock(m_mutex);
+	auto it = m_resident_compute.find(key);
+	if (it == m_resident_compute.end() || it->second.spirv_hash != spirv_hash ||
+	    it->second.shader_hash != shader_hash) return {};
+	auto pipeline = std::move(it->second.pipeline);
+	m_resident_compute.erase(it);
+	if (Common::EnvRead::PerfLines()) {
+		std::fprintf(stderr, "COMPUTE_RESIDENT taken=1 cs=0x%016llx key=%s\n",
+		             static_cast<unsigned long long>(shader_hash), HexKey(key).c_str());
+	}
+	return pipeline;
+}
+
 void ShaderPrecompiler::Compile(const PrecompileStageRecord& record, uint64_t key, bool warm) {
 	// A warm job (the shader reuse) makes no pipeline: nothing to do once the store does not want it.
 	if (warm && !ReuseWanted(key)) {
 		return;
 	}
 	// A queued key alone does not establish that the driver created a pipeline.
-	static const auto tracked = ComputeReplayHashes("KYTY_COMPUTE_REPLAY_KEYS");
+	const auto& tracked = ReplayKeys();
 	const auto report = [&](const char* outcome, double driver_ms) {
 		if (!warm && !tracked.empty() && tracked.contains(key)) {
 			std::fprintf(stderr, "COMPUTE_REPLAY_RESULT key=%s outcome=%s driver_ms=%.3f\n",
@@ -3031,7 +3330,7 @@ bool ShaderPrecompiler::BeforeCompile(uint64_t key) {
 	auto& job = m_jobs[found->second];
 	if (job.state == JobState::Queued) {
 		job.state = JobState::Dropped;
-		if (job.graphics) ReleaseStagesLocked(m_graphics_records[job.record], m_unused_modules);
+		if (job.graphics && !job.resident) ReleaseStagesLocked(m_graphics_records[job.record], m_unused_modules);
 		// Through (the GPU thread compiles it now): counted as finished for the progress, once Start counted it queued.
 		if (g_progress.started.load(std::memory_order_acquire)) {
 			g_progress.finished.fetch_add(1, std::memory_order_relaxed);
@@ -3425,18 +3724,26 @@ void ShaderPrecompiler::Record(const PrecompileStageRecord& record) {
 		return;
 	}
 	if (m_graphics_journal == nullptr || !m_recorded_graphics.insert(key).second) return;
+	// A table worker and the first draw taking its result can race to append the same key.
 	const auto words = SerializeStage(record);
 	// Guard: a record must reload to the key it was made under, or the next session never finds it (4.11.2026: five
 	// pixel inputs of the key were not serialized and those permutations were translated again every session).
-	if (PrecompileStageRecord reloaded; !DeserializeStage(words, reloaded) || reloaded.Key() != key) {
+	if (PrecompileStageRecord reloaded; !DeserializeStage(words, reloaded) || !TableKeyAsked(reloaded) ||
+	    reloaded.Key() != key) {
 		static std::atomic_uint logged {0};
 		if (logged.fetch_add(1, std::memory_order_relaxed) < 16u) {
 			std::fprintf(stderr, "SHADER_PRECOMPILE record does not reload to its key: hash=0x%016llx stage=%u\n",
 			             static_cast<unsigned long long>(record.shader_hash), static_cast<unsigned>(record.stage));
 		}
+		m_recorded_graphics.erase(key);
+		return;
 	}
 	WritePayload(m_graphics_journal, words);
-	std::fflush(m_graphics_journal);
+	const bool written = std::fflush(m_graphics_journal) == 0 && !std::ferror(m_graphics_journal);
+	if (Common::EnvRead::PerfLines() || !written) {
+		std::fprintf(stderr, "GFX_STAGE_RECORD key=%016llx written=%u\n",
+		             static_cast<unsigned long long>(key), written ? 1u : 0u);
+	}
 }
 
 void ShaderPrecompiler::RecordPipeline(const PrecompileGraphicsRecord& record) {

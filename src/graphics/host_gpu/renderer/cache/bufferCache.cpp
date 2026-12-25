@@ -1,3 +1,4 @@
+#include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
 #include "graphics/host_gpu/renderer/dispatchCensus.h"
 #include "graphics/guest_gpu/chunkCensus.h"
@@ -638,7 +639,7 @@ void BufferCache::ChangeRegister(BufferId id) {
 		const auto [it, inserted] = m_buffers.emplace(buffer.CpuAddress(), id);
 		(void)it;
 		EXIT_IF(!inserted);
-		m_total_used_memory += buffer.Size();
+		m_total_used_memory += buffer.Capacity();
 		m_registered_bytes += buffer.Size();
 		if (!buffer.IsDirect()) MarkCpuDirtyRange(buffer.CpuAddress(), buffer.Size()); // KYTY_PERF_DIRECT_RANGES
 		g_cpu_dirty_epoch.fetch_add(1, std::memory_order_release);
@@ -677,8 +678,8 @@ void BufferCache::ChangeRegister(BufferId id) {
 		const auto found = m_buffers.find(buffer.CpuAddress());
 		EXIT_IF(found == m_buffers.end() || found->second != id);
 		m_buffers.erase(found);
-		EXIT_IF(buffer.Size() > m_total_used_memory);
-		m_total_used_memory -= buffer.Size();
+		EXIT_IF(buffer.Capacity() > m_total_used_memory);
+		m_total_used_memory -= buffer.Capacity();
 		m_registered_bytes -= std::min(m_registered_bytes, buffer.Size());
 		{
 			m_lru_cache.Free(buffer.lru_id);
@@ -708,7 +709,47 @@ void BufferCache::TouchBuffer(Buffer& buffer) {
 	}
 }
 
-void BufferCache::DeleteBuffer(BufferId id) {
+// VMA reports estimated heap usage. Measure outside slot locks and keep query
+// time separate from buffer creation. A submit does not imply GPU completion.
+void BufferCache::ReportJoinBudget(const char* phase, uint64_t tick, uint64_t bytes, uint64_t create_ns) const {
+	if (!Common::SlowFrame::t_exec || Common::SlowFrame::Threshold() == 0u || !m_graphics.CanReportMemoryUsage()) return;
+	uint64_t usage = 0, budget = 0, blocks = 0, allocated = 0;
+	const auto start = Common::SlowFrame::NowNs();
+	m_graphics.GetDeviceLocalMemoryStats(usage, budget, blocks, allocated);
+	const auto query_ns = Common::SlowFrame::NowNs() - start;
+	const auto kib = [](uint64_t n) { return static_cast<unsigned long long>(n >> 10u); };
+	std::fprintf(stderr, "BUF_JOIN_VRAM phase=%s tick=%llu size_KiB=%llu pending_KiB=%llu used_KiB=%llu budget_KiB=%llu "
+	                     "blocks_KiB=%llu allocated_KiB=%llu create_us=%llu query_ns=%llu\n",
+	             phase, static_cast<unsigned long long>(tick), kib(bytes),
+	             kib(m_deferred_join_bytes.load(std::memory_order_relaxed)), kib(usage), kib(budget), kib(blocks),
+	             kib(allocated), static_cast<unsigned long long>(create_ns / 1000u), static_cast<unsigned long long>(query_ns));
+}
+
+bool BufferCache::TakeJoinSubmit() {
+	if (!JoinSubmitDue() || m_upload_batch.active || m_in_eager_readbacks) return false;
+	if (m_join_tick != m_scheduler.CurrentTick()) {
+		m_join_bytes = 0;
+		return false;
+	}
+	// 4106a97 first stalled allocating at 455 MiB. Keep its 768 MiB
+	// boundary for A/B with the same instrumentation.
+	static const bool early = [] {
+		const char* value = std::getenv("KYTY_PERF_JOIN_EARLY");
+		return value != nullptr && value[0] == '1' && value[1] == '\0';
+	}();
+	if (!early && m_join_bytes < 2 * JoinSubmitThreshold) return false;
+	const auto bytes = m_join_bytes;
+	m_join_bytes = 0;
+	if (Common::SlowFrame::Threshold() != 0u) {
+		std::fprintf(stderr, "BUF_JOIN_SUBMIT tick=%llu joined_KiB=%llu pending_KiB=%llu\n",
+		             static_cast<unsigned long long>(m_join_tick),
+		             static_cast<unsigned long long>(bytes >> 10u),
+		             static_cast<unsigned long long>(m_deferred_join_bytes.load(std::memory_order_relaxed) >> 10u));
+	}
+	return true;
+}
+
+void BufferCache::DeleteBuffer(BufferId id, bool joined) {
 	if (IsBufferInvalid(id)) {
 		return;
 	}
@@ -722,11 +763,39 @@ void BufferCache::DeleteBuffer(BufferId id) {
 		std::fprintf(stderr, "BUF_DELETE frame=%u addr=0x%llx size=0x%llx\n", DebugPresentCount().load(std::memory_order_relaxed),
 		             static_cast<unsigned long long>(gone.CpuAddress()), static_cast<unsigned long long>(gone.Size()));
 	}
+	uint64_t retiring = 0;
+	if (joined && m_scheduler.Active()) {
+		const auto& old = m_slot_buffers[id];
+		static const bool enabled = [] {
+			const char* value = std::getenv("KYTY_PERF_JOIN_SUBMIT");
+			return value == nullptr ? Common::EnvRead::ResourcePools() : value[0] == '1' && value[1] == '\0';
+		}();
+		if (enabled && old.Size() >= (16ull << 20u) && !old.IsDirect()) {
+			const auto handle = reinterpret_cast<uint64_t>(static_cast<VkBuffer>(old.Handle()));
+			const auto ready = m_buffer_ready_tick.find(handle);
+			const auto tick = m_scheduler.CurrentTick();
+			if (ready != m_buffer_ready_tick.end() && ready->second == tick) {
+				if (m_join_tick != tick) {
+					m_join_tick = tick;
+					m_join_bytes = 0;
+				}
+				retiring = old.Capacity();
+				m_join_bytes += retiring;
+				m_deferred_join_bytes.fetch_add(retiring, std::memory_order_relaxed);
+			}
+		}
+	}
 	Unregister(id);
 	if (m_scheduler.Active()) {
-		m_scheduler.DeferOperation([this, id] {
-			const LookupWriteGuard lookup_guard(*this); // the resolve thread's lookups
-			m_slot_buffers.erase(id);
+		m_scheduler.DeferOperation([this, id, retiring, tick = retiring ? m_join_tick : 0] {
+			{
+				const LookupWriteGuard lookup_guard(*this); // the resolve thread's lookups
+				m_slot_buffers.erase(id);
+			}
+			if (retiring != 0) {
+				m_deferred_join_bytes.fetch_sub(retiring, std::memory_order_relaxed);
+				ReportJoinBudget("retired", tick, retiring);
+			}
 		});
 	} else {
 		const LookupWriteGuard lookup_guard(*this); // the resolve thread's lookups
@@ -907,8 +976,59 @@ void BarReadsProbe(uint64_t bytes, uint64_t ns) {
 }
 } // namespace
 
+// KYTY_TRACE_SRT_DECISIONS: describe the last IdleEarly opportunity as it
+// was before a demand read updates its own hot slot. Never drive policy from it.
+namespace {
+struct SrtPassTrace {
+	struct Slot {
+		uint64_t base, previous, age;
+		unsigned hits;
+		const char* result;
+	};
+	const void* owner = nullptr;
+	uint64_t tick = 0, known = 0;
+	size_t count = 0;
+	const char* stop = "none";
+	Slot slots[512];
+
+	template <typename Windows>
+	void Begin(const void* cache, uint64_t now, uint64_t completed, uint64_t clock,
+			   const Windows& windows, const char* state) {
+		owner = cache;
+		tick = now;
+		known = completed;
+		stop = state;
+		count = 0;
+		for (const auto& hot: windows) {
+			if (count == std::size(slots)) {
+				stop = "overflow";
+				break;
+			}
+			slots[count++] = {hot.start, hot.srt_tick, clock - hot.last_use, hot.hits, nullptr};
+		}
+	}
+
+	void Print(const void* cache, uint64_t request, uint64_t demand) const {
+		if (owner != cache || tick > demand) return;
+		Slot prior {0, 0, 0, 0, "absent"};
+		for (size_t i = 0; i < count; ++i) {
+			if (slots[i].base == (request & ~uint64_t {65535})) {
+				prior = slots[i];
+				break;
+			}
+		}
+		const auto u = [](uint64_t n) { return static_cast<unsigned long long>(n); };
+		std::fprintf(stderr, "SRT_DECISION tick=%llu idle=%llu known=%llu previous=%llu age=%llu hits=%u result=%s stop=%s\n",
+					 u(demand), u(tick), u(known), u(prior.previous), u(prior.age), prior.hits,
+					 prior.result ? prior.result : stop, stop);
+	}
+};
+thread_local std::unique_ptr<SrtPassTrace> srt_trace;
+} // namespace
+
 template <bool async>
-bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size) {
+bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size,
+                                       uint64_t request, uint64_t request_size) {
 	const Common::SlowFrame::Scope slow_frame_scope(Common::SlowFrame::Download); // KYTY_TRACE_SLOW_FRAMES
 	ChunkCensus::t_downloads++; // KYTY_TRACE_CHUNK_CENSUS (hole)
 	KYTY_PROFILER_BLOCK("BufferCache::DownloadBufferMemory");
@@ -1039,6 +1159,48 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		}
 	}
 	if (label) GpuTimer::LabelEnd(native);
+	// KYTY_TRACE_SLOW_FRAMES: record the demanded bytes separately from the wider download.
+	// The 64 KiB ticks include command emission and can include unrelated neighbours.
+	// Per-range ticks may only describe obtain time. Neither estimate controls synchronization.
+	const bool trace_candidate = !async && request_size != 0 && Common::SlowFrame::t_exec &&
+	                             Common::SlowFrame::Threshold() != 0u;
+	static const bool trace_faults = [] {
+		const char* v = std::getenv("KYTY_TRACE_FAULT_COPY");
+		return v == nullptr || (v[0] == '1' && v[1] == 0);
+	}();
+	const bool trace_fault = trace_candidate && trace_faults && PerfCurrentReason() == PerfReason::FaultGame;
+	const bool trace_request = trace_fault || (trace_candidate && PerfCurrentReason() == PerfReason::SrtWalker);
+	struct Source {
+		uint64_t bytes = 0, granule = 0, range = 0;
+		bool gap = false, range_gap = false, pending = false;
+	};
+	Source need, window;
+	uint64_t ready_tick = 0;
+	const auto regions = copies.size();
+	if (trace_request) {
+		const auto handle = reinterpret_cast<uint64_t>(static_cast<VkBuffer>(buffer.Handle()));
+		const auto ready  = m_buffer_ready_tick.find(handle);
+		if (ready != m_buffer_ready_tick.end()) ready_tick = ready->second;
+		const auto note = [&](Source& dst, uint64_t lo, uint64_t hi) {
+			if (lo >= hi) return;
+			dst.bytes += hi - lo;
+			dst.pending |= HasBarPendingOverlap(lo, hi);
+			const auto range = QueryWriteTick(lo, hi);
+			dst.range_gap |= range == 0;
+			dst.range = std::max(dst.range, range);
+			for (auto key = WriteTickKey(lo); key <= WriteTickKey(hi - 1); ++key) {
+				const auto writer = GranuleWriteTick(key);
+				if (!writer) dst.gap = true;
+				else dst.granule = std::max(dst.granule, *writer);
+			}
+		};
+		for (const auto& copy: copies) {
+			const uint64_t lo = buffer_address + copy.srcOffset;
+			const uint64_t hi = lo + copy.size;
+			note(window, lo, hi);
+			note(need, std::max(lo, request), std::min(hi, request + request_size));
+		}
+	}
 	auto publish = [this, mapped, offset, total_size, buffer_address, ring,
 	                copies = std::move(copies), owner = std::move(temporary)] {
 		KYTY_PROFILER_BLOCK("Download::Publish");
@@ -1063,10 +1225,13 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	} else {
 		const auto              tick       = m_scheduler.CurrentTick();
 		const bool              trace_dl   = DownloadWaitTrace::Enabled();
-		const auto              wait_start = trace_dl ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+		const auto known_before = trace_request ? m_scheduler.GetMasterSemaphore().KnownGpuTick() : 0;
+		const auto wait_start = (trace_dl || trace_request) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 		SyncTimeline::SiteScope timeline_site(SyncTimeline::Site::Copy); // KYTY_TRACE_SYNC_TIMELINE
 		m_scheduler.Wait(tick);
+		const auto waited_at = trace_request ? std::chrono::steady_clock::now() : wait_start;
 		m_scheduler.WaitPriorityOperations(tick);
+		const auto priority_at = trace_request ? std::chrono::steady_clock::now() : wait_start;
 		if (trace_dl) {
 			using namespace DownloadWaitTrace;
 			const int r    = g_last_bar_reason;
@@ -1086,6 +1251,38 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			}
 		}
 		publish();
+		if (trace_request) {
+			const auto published_at = std::chrono::steady_clock::now();
+			const auto us = [](auto a, auto b) {
+				return static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
+			};
+			if (us(wait_start, published_at) >= 5000u) {
+				const auto u = [](uint64_t n) { return static_cast<unsigned long long>(n); };
+				if (trace_fault) {
+					std::fprintf(stderr,
+					             "FAULT_COPY presented=%u tick=%llu known=%llu ready=%llu size=%llu need=%llu "
+					             "copied=%llu regions=%llu direct=%d pending=%d window_pending=%d "
+					             "granule=%llu window_granule=%llu scheduler_us=%llu priority_us=%llu publish_us=%llu\n",
+					             DebugPresentCount().load(std::memory_order_relaxed), u(tick), u(known_before), u(ready_tick),
+					             u(request_size), u(need.bytes), u(window.bytes), u(regions), int(direct), int(need.pending),
+					             int(window.pending), u(need.gap ? 0 : need.granule), u(window.gap ? 0 : window.granule),
+					             us(wait_start, waited_at), us(waited_at, priority_at), us(priority_at, published_at));
+				} else {
+					std::fprintf(stderr,
+					             "SRT_COPY presented=%u tick=%llu known=%llu ready=%llu cls=%u request=0x%llx size=%llu "
+					             "need=%llu copied=%llu regions=%llu direct=%d pending=%d window_pending=%d "
+					             "granule=%llu window_granule=%llu range=%llu window_range=%llu "
+					             "scheduler_us=%llu priority_us=%llu publish_us=%llu\n",
+					             DebugPresentCount().load(std::memory_order_relaxed), u(tick), u(known_before), u(ready_tick),
+					             static_cast<unsigned>(ShaderRecompiler::IR::t_srt_read_class), u(request), u(request_size),
+					             u(need.bytes), u(window.bytes), u(regions), int(direct), int(need.pending), int(window.pending),
+					             u(need.gap ? 0 : need.granule), u(window.gap ? 0 : window.granule),
+					             u(need.range_gap ? 0 : need.range), u(window.range_gap ? 0 : window.range),
+					             us(wait_start, waited_at), us(waited_at, priority_at), us(priority_at, published_at));
+					if (srt_trace) srt_trace->Print(this, request, tick);
+				}
+			}
+		}
 		ReportDownloadToBacking();
 	}
 	return true;
@@ -1245,6 +1442,53 @@ void NoteInvalidateProtectMerge(bool merged) {
 	std::fprintf(stderr, "PERF invalidate_protect_merge pairs=%llu merged=%llu fallback=%llu (per ~5 s)\n",
 	             take(stats.pairs), take(stats.merged), take(stats.fallback));
 }
+
+// Diagnostic only. Group attempts into single writes so logging does not flush stderr per fault.
+// Each row records completed presents, exact guest range, queue and execution ns, path, retry index,
+// flags (eligible, pending eager, unregistered, handed back), steady-clock call start ns, caller and
+// worker thread IDs. The queue interval ends at the existing ExecTimer start. Omit a partial final block.
+struct InvalidateTrace {
+	const RingCensus::Request* request = nullptr;
+	const uint64_t*            defer   = nullptr;
+	uint64_t                   address = 0;
+	uint64_t                   bytes   = 0;
+	uint64_t                   queued  = 0;
+	uint32_t                   attempt = 0;
+	uint32_t                   flags   = 0;
+	uint64_t                   call_ns = 0;
+	uint32_t                   caller  = 0;
+
+	void Record(uint64_t elapsed) const {
+		static const bool enabled = [] {
+			const auto* v = std::getenv("KYTY_TRACE_INVALIDATE");
+			return v == nullptr || v[0] != '0';
+		}();
+		if (!enabled) return;
+		static thread_local char block[6144];
+		static thread_local size_t used = 0;
+		static thread_local uint32_t count = 0;
+		static thread_local uint32_t batches = 0;
+		if (batches >= 8192u) return;
+		const auto u = [](uint64_t value) { return static_cast<unsigned long long>(value); };
+		const int n = std::snprintf(block + used, sizeof(block) - used, " %u:%llx:%llx:%llu:%llu:%u:%u:%u:%llu:%u:%u",
+		                            static_cast<unsigned>(DebugPresentCount().load(std::memory_order_relaxed)),
+		                            u(address), u(bytes), u(queued), u(elapsed), static_cast<unsigned>(request->path),
+		                            attempt, flags | (*defer != 0 ? 8u : 0u), u(call_ns), caller,
+		                            Common::StallWatchdog::CurrentThreadId());
+		if (n <= 0 || static_cast<size_t>(n) >= sizeof(block) - used) {
+			std::fprintf(stderr, "INVALIDATE_TRACE overflow\n");
+			batches = 8192u;
+			return;
+		}
+		used += static_cast<size_t>(n);
+		if (++count == 32u) {
+			std::fprintf(stderr, "INVALIDATE_TRACE%s\n", block);
+			count = 0;
+			used = 0;
+			if (++batches == 8192u) std::fprintf(stderr, "INVALIDATE_TRACE limit\n");
+		}
+	}
+};
 } // namespace
 
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
@@ -1281,13 +1525,15 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 	for (uint32_t attempt = 0;; ++attempt) {
 		uint64_t   defer_tick  = 0;
 		const bool allow_defer = caller_eligible && attempt < CallerMaxDeferrals;
+		const auto caller_id = is_write && perf_time && Common::SlowFrame::Threshold() != 0u
+		                           ? Common::StallWatchdog::CurrentThreadId() : 0u;
 		const auto call_start  = perf_time ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 		// KYTY_TRACE_SYNC_TIMELINE: when, and from which thread, the command was sent.
 		const auto timeline_call =
 		    SyncTimeline::Enabled() ? SyncTimeline::Call(GuestGpu::IsGpuThread()) : SyncTimeline::CallInfo {};
 		// Today's request: runs on the GPU thread (SendCommandSync below).
 		auto request = [this, vaddr, size, is_write, reason, perf_time, call_start, timeline_call, caller_eligible,
-		                allow_defer, attempt, last_tick, defer = &defer_tick, deferred] {
+		                allow_defer, attempt, last_tick, defer = &defer_tick, deferred, caller_id] {
 			// KYTY_TRACE_RING_CENSUS (diagnostic): a write request's census record, inactive unless the census is on.
 			RingCensus::Request census;
 			struct CensusEnd {
@@ -1331,24 +1577,30 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			struct ExecTimer {
 				PerfReasonStats*                      stats = nullptr;
 				std::chrono::steady_clock::time_point start {};
+				InvalidateTrace trace {};
 				~ExecTimer() {
 					if (stats == nullptr) return;
-					stats->exec_nanos.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-					                                                      std::chrono::steady_clock::now() - start)
-					                                                      .count()),
-					                            std::memory_order_relaxed);
+					const auto ns = static_cast<uint64_t>(
+					    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+					stats->exec_nanos.fetch_add(ns, std::memory_order_relaxed);
+					if (trace.request != nullptr) trace.Record(ns);
 				}
 			} exec_timer;
 			if (perf_time) {
 				exec_timer.stats = &PerfReasons()[static_cast<uint32_t>(reason)];
 				exec_timer.start = std::chrono::steady_clock::now();
-				exec_timer.stats->queue_nanos.fetch_add(
-				    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(exec_timer.start - call_start).count()),
-				    std::memory_order_relaxed);
+				const auto queued = static_cast<uint64_t>(
+				    std::chrono::duration_cast<std::chrono::nanoseconds>(exec_timer.start - call_start).count());
+				exec_timer.stats->queue_nanos.fetch_add(queued, std::memory_order_relaxed);
+				if (is_write && Common::SlowFrame::Threshold() != 0u) {
+					const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(call_start.time_since_epoch()).count();
+					exec_timer.trace = {&census, defer, vaddr, size, queued, attempt, caller_eligible ? 1u : 0u,
+					                    static_cast<uint64_t>(ns), caller_id};
+				}
 			}
 			// A download that copied GPU-written bytes (and so waited for the GPU), timed per reason.
 			const auto timed_download = [&](Buffer& target, uint64_t address, uint64_t bytes) {
-				const auto download = [&] { return DownloadBufferMemory<false>(target, address, bytes); };
+				const auto download = [&] { return DownloadBufferMemory<false>(target, address, bytes, vaddr, size); };
 				if (!PerfEnabled()) {
 					const bool copied = download();
 					if (copied) ReadbackBurn(); // KYTY_DIAG_GPU_BURN_AT=readback (measurement only)
@@ -1389,6 +1641,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 				return copied;
 			};
 			if (is_write && !IsRegionRegistered(vaddr, size)) {
+				exec_timer.trace.flags |= 4u;
 				return;
 			}
 			// The caller wait: before this request changes anything, what it would wait for. Bytes that
@@ -1452,8 +1705,17 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			const bool pending = in_eager && std::ranges::any_of(m_eager_readbacks, [&](const EagerReadback& entry) {
 				return EagerEntryOverlaps(entry, eager_lo, eager_hi);
 			});
-			if (pending) ApplyEagerReadbacks(eager_lo, eager_hi - eager_lo, true);
-			if (!is_write && size <= 64u * 1024u) RecordHotRead(vaddr);
+			if (pending) {
+				exec_timer.trace.flags |= 2u;
+				ApplyEagerReadbacks(eager_lo, eager_hi - eager_lo, true);
+			}
+			if (!is_write && size <= 64u * 1024u) {
+				RecordHotRead(vaddr);
+				if (reason == PerfReason::SrtWalker && size <= 64u) {
+					const auto slot = m_hot_read_index.find(vaddr & ~uint64_t {65535});
+					if (slot != m_hot_read_index.end()) m_hot_reads[slot->second].srt_tick = m_scheduler.CurrentTick();
+				}
+			}
 			if (!m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
 				PerfCount(pending ? PerfKind::EagerWait : PerfKind::EagerHit);
 				if (pending) ReadbackBurn(); // KYTY_DIAG_GPU_BURN_AT=readback (measurement only)
@@ -2757,7 +3019,7 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 	new_buffer.CopyFrom(m_scheduler.Current(), overlap, 0,
 	                    overlap.CpuAddress() - new_buffer.CpuAddress(), overlap.Size());
 	if (UploadClobberCheck()) C0Note(overlap.CpuAddress(), overlap.Size(), C0Event::Join, overlap.CpuAddress()); // D4 K0
-	DeleteBuffer(overlap_id);
+	DeleteBuffer(overlap_id, true);
 }
 
 BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
@@ -2799,13 +3061,68 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 		}
 	}
 
+	const auto span = overlap.end - overlap.begin;
+	// Reserve only physical space. ResolveOverlaps still decides every logical
+	// range, and every required neighbour still goes through JoinOverlap.
+	static const bool grow_backing = [] {
+		const char* value = std::getenv("KYTY_PERF_BUFFER_CAPACITY");
+		return value == nullptr ? Common::EnvRead::ResourcePools() : value[0] == '1' && value[1] == '\0';
+	}();
+	// Repeated forward joins just above 64 MiB already use dedicated BDA memory.
+	// Keep that class and only extend its prefix in the same command recording.
+	static const bool grow_dedicated = [] {
+		const char* value = std::getenv("KYTY_PERF_DEDICATED_GROW");
+		return value == nullptr ? Common::EnvRead::ResourcePools() : value[0] == '1' && value[1] == '\0';
+	}();
+	Buffer* prefix = nullptr;
+	uint64_t reserve_bytes = 0;
+	constexpr uint64_t pooled_limit = 64ull << 20u;
+	constexpr uint64_t step = 2ull << 20u;
+	// Small forward joins often precede another 2-4 MiB leap while recording.
+	// Keep the original reservation trigger and both allocation class limits.
+	static const bool wide_reserve = [] {
+		const char* value = std::getenv("KYTY_PERF_WIDE_RESERVE");
+		return value == nullptr || (value[0] == '1' && value[1] == '\0');
+	}();
+	const uint64_t spare = wide_reserve ? 2 * step : step;
+	const bool dedicated = span > pooled_limit;
+	const uint64_t max_capacity = dedicated && grow_dedicated ? (80ull << 20u) : pooled_limit;
+	if (grow_backing && span <= max_capacity && span > (32ull << 20u) && overlap.first != overlap.last &&
+	    overlap.first->first == overlap.begin && m_scheduler.Active() && !UploadClobberCheck()) {
+		auto& old = m_slot_buffers[overlap.first->second];
+		if (!old.IsDirect() && old.Mapped().empty() && old.Size() >= (32ull << 20u) &&
+		    (!dedicated || old.Size() > pooled_limit) && old.Size() < span && span - old.Size() <= spare &&
+		    !HasPendingReadback(overlap.begin, span) && !HasBarPendingOverlap(overlap.begin, overlap.end)) {
+			const auto current_recording = [&] {
+				const auto handle = reinterpret_cast<uint64_t>(static_cast<VkBuffer>(old.Handle()));
+				const auto ready = m_buffer_ready_tick.find(handle);
+				return ready != m_buffer_ready_tick.end() && ready->second == m_scheduler.CurrentTick();
+			};
+			if (span <= old.Capacity()) {
+				if ((!dedicated && span - old.Size() <= step) || current_recording()) prefix = &old;
+			} else if (span - old.Size() <= step && current_recording()) {
+				reserve_bytes = std::min(spare, max_capacity - span);
+			}
+		}
+	}
+	const bool sample_join = prefix == nullptr && span >= (16ull << 20u) && overlap.first != overlap.last &&
+	                         Common::SlowFrame::t_exec && Common::SlowFrame::Threshold() != 0u;
+	if (sample_join) ReportJoinBudget("before", m_scheduler.CurrentTick(), span);
+	const uint64_t create_start = sample_join ? Common::SlowFrame::NowNs() : 0;
 	const auto id = [&] {
 		const LookupWriteGuard lookup_guard(*this); // the resolve thread's lookups: the slot storage may grow
+		if (prefix != nullptr) return m_slot_buffers.insert(Buffer::GrowTag {}, *prefix, span);
 		return m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, overlap.begin,
 		                             AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress,
-		                             overlap.end - overlap.begin);
+		                             span, false, reserve_bytes);
 	}();
+	if (sample_join) ReportJoinBudget("created", m_scheduler.CurrentTick(), span, Common::SlowFrame::NowNs() - create_start);
 	const auto& buffer = m_slot_buffers[id];
+	if (sample_join && reserve_bytes != 0) {
+		std::fprintf(stderr, "BUF_RESERVE tick=%llu span_KiB=%llu capacity_KiB=%llu base=0x%llx\n",
+		             static_cast<unsigned long long>(m_scheduler.CurrentTick()), static_cast<unsigned long long>(span >> 10u),
+		             static_cast<unsigned long long>(buffer.Capacity() >> 10u), static_cast<unsigned long long>(overlap.begin));
+	}
 	if (UploadClobberCheck()) C0Note(overlap.begin, overlap.end - overlap.begin, C0Event::Create, overlap.end - overlap.begin); // D4 K0
 	SetVulkanObjectNameF(m_graphics.device, buffer.Handle(),
 	                     "Kyty.GameBuffer[guest=0x{:016x} size=0x{:x}]", overlap.begin,
@@ -2832,18 +3149,34 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	uint64_t copy_bytes = 0;
 	for (auto it = overlap.first; it != overlap.last;) {
 		const auto old_id = (it++)->second;
+		if (prefix == &m_slot_buffers[old_id]) {
+			buffer.PreservePrefix(m_scheduler.Current(), prefix->Size());
+			if (!overlap.has_stream_leap) m_slot_buffers[id].IncreaseStreamScore(prefix->StreamScore() + 1);
+			if (trace_spans) {
+				std::fprintf(stderr, "BUF_RETAIN tick=%llu base=0x%llx kept_KiB=%llu span_KiB=%llu capacity_KiB=%llu\n",
+				             static_cast<unsigned long long>(m_scheduler.CurrentTick()),
+				             static_cast<unsigned long long>(overlap.begin),
+				             static_cast<unsigned long long>(prefix->Size() >> 10u),
+				             static_cast<unsigned long long>(span >> 10u),
+				             static_cast<unsigned long long>(buffer.Capacity() >> 10u));
+			}
+			prefix = nullptr;
+			DeleteBuffer(old_id); // retire the old slot only, no backing allocation was released
+			continue;
+		}
 		if (trace_spans) {
 			const auto& old = m_slot_buffers[old_id];
 			copy_bytes += old.Size();
 			if (old.Size() >= (16ull << 20u)) {
 				const auto handle = reinterpret_cast<uint64_t>(static_cast<VkBuffer>(old.Handle()));
 				const auto ready = m_buffer_ready_tick.find(handle);
-				std::fprintf(stderr, "BUF_LARGE_JOIN tick=%llu source_tick=%llu old_KiB=%llu span_KiB=%llu req_KiB=%llu leap=%d\n",
+				std::fprintf(stderr, "BUF_LARGE_JOIN tick=%llu source_tick=%llu old_KiB=%llu span_KiB=%llu req_KiB=%llu leap=%d old=0x%llx base=0x%llx\n",
 				             static_cast<unsigned long long>(m_scheduler.CurrentTick()),
 				             static_cast<unsigned long long>(ready == m_buffer_ready_tick.end() ? 0 : ready->second),
 				             static_cast<unsigned long long>(old.Size() >> 10u),
 				             static_cast<unsigned long long>((overlap.end - overlap.begin) >> 10u),
-				             static_cast<unsigned long long>(size >> 10u), overlap.has_stream_leap ? 1 : 0);
+				             static_cast<unsigned long long>(size >> 10u), overlap.has_stream_leap ? 1 : 0,
+				             static_cast<unsigned long long>(old.CpuAddress()), static_cast<unsigned long long>(overlap.begin));
 			}
 		}
 		JoinOverlap(id, old_id, !overlap.has_stream_leap);
@@ -2955,6 +3288,74 @@ uint64_t BufferCache::RecentlyRetiredBytes() {
 	return total;
 }
 
+namespace {
+// KYTY_TRACE_UPLOAD_WALK: classify completed written walks using the existing dispatch timer.
+// Only the execution thread reports. Flush complete 32-present blocks, omitting the final partial one.
+struct WrittenWalkTrace {
+	struct Bin {
+		uint64_t calls, ns, bytes, runs, multi_region, slow_ns, staging_ns;
+	};
+	Bin      bins[16] {};
+	uint32_t first = 0;
+	uint32_t reports = 0;
+	bool     active = false;
+
+	void Flush() const {
+		char   line[3072];
+		size_t used = 0;
+		const auto u = [](uint64_t x) { return static_cast<unsigned long long>(x); };
+		for (const auto& b: bins) {
+			const int n = std::snprintf(line + used, sizeof(line) - used, " %llu:%llu:%llu:%llu:%llu:%llu:%llu",
+			                            u(b.calls), u(b.ns), u(b.bytes), u(b.runs), u(b.multi_region), u(b.slow_ns), u(b.staging_ns));
+			if (n <= 0 || static_cast<size_t>(n) >= sizeof(line) - used) {
+				std::fprintf(stderr, "WRITTEN_WALK overflow\n");
+				return;
+			}
+			used += static_cast<size_t>(n);
+		}
+		std::fprintf(stderr, "WRITTEN_WALK first=%u%s\n", first, line);
+	}
+
+	void Note(uint32_t presented, uint64_t addr, uint64_t size, bool bda, uint64_t bytes, uint64_t runs, uint64_t ns,
+	          uint64_t staging_ns) {
+		if (reports >= 4096u || size == 0) return;
+		const uint32_t base = presented & ~31u;
+		if (!active || first != base) {
+			if (active) {
+				Flush();
+				if (++reports == 4096u) {
+					std::fprintf(stderr, "WRITTEN_WALK limit\n");
+					return;
+				}
+				for (auto& bin: bins) bin = {};
+			}
+			active = true;
+			first  = base;
+		}
+		// Bits 3 and 2: BDA and nonempty. Low bits: 1, 2-4, 5-64, 65+ tracker pages.
+		const auto end   = addr + (size - 1);
+		const auto pages = end / TRACKER_PAGE_SIZE - addr / TRACKER_PAGE_SIZE + 1;
+		const auto width = pages == 1 ? 0u : pages <= 4 ? 1u : pages <= 64 ? 2u : 3u;
+		auto&      b     = bins[(bda ? 8u : 0u) + (runs != 0 ? 4u : 0u) + width];
+		b.calls++;
+		b.ns += ns;
+		b.bytes += bytes;
+		b.runs += runs;
+		b.staging_ns += staging_ns;
+		b.multi_region += (addr / TRACKER_REGION_SIZE != end / TRACKER_REGION_SIZE);
+		if (ns >= 100000u) b.slow_ns += ns;
+	}
+};
+
+bool TraceWrittenWalk() {
+	static const bool enabled = [] {
+		const auto* v = std::getenv("KYTY_TRACE_UPLOAD_WALK");
+		return v == nullptr || v[0] != '0';
+	}();
+	return enabled;
+}
+} // namespace
+
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer, uint64_t* uploaded_bytes, UploadCaller caller) {
 	const Common::SlowFrame::Scope slow_frame_scope(Common::SlowFrame::SyncBuffer); // KYTY_TRACE_SLOW_FRAMES
@@ -2976,6 +3377,11 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size = 0;
 	vk::Buffer                  source;
+	uint64_t staging_ns = 0;
+	constexpr auto walk_slot = static_cast<size_t>(DispatchSub::OwUploadWalk);
+	const bool trace_walk = is_written && t_dispatch_sub_on && Common::SlowFrame::t_exec &&
+	                        (caller == UploadCaller::Obtain || caller == UploadCaller::BdaRange) && TraceWrittenWalk();
+	const uint64_t before_walk = trace_walk ? t_dispatch_sub_ns[walk_slot] : 0;
 	std::optional<DispatchSubTimer> walk_timer(std::in_place, is_written ? DispatchSub::OwUploadWalk : DispatchSub::Count);
 	m_memory_tracker.ForEachUploadRange(
 	    vaddr, size, is_written,
@@ -2983,8 +3389,18 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		    copies.emplace_back(total_size, buffer.Offset(address), bytes);
 		    total_size += bytes;
 	    },
-	    [&]() noexcept { source = UploadCopies(buffer, copies, total_size); });
+	    [&]() noexcept {
+		    const bool measure = trace_walk && !copies.empty();
+		    const auto start   = measure ? Common::SlowFrame::NowNs() : 0;
+		    source = UploadCopies(buffer, copies, total_size);
+		    if (measure) staging_ns = Common::SlowFrame::NowNs() - start;
+	    });
 	walk_timer.reset();
+	if (trace_walk && t_dispatch_sub_on && t_dispatch_sub_ns[walk_slot] >= before_walk) {
+		static thread_local WrittenWalkTrace trace;
+		trace.Note(DebugPresentCount().load(std::memory_order_relaxed), vaddr, size, caller == UploadCaller::BdaRange,
+		           total_size, copies.size(), t_dispatch_sub_ns[walk_slot] - before_walk, staging_ns);
+	}
 	if (source) {
 		t_obtain_work++; // KYTY_CHECK_PEEK
 		if (t_translator != 0) TranslatorNote(2);
@@ -5003,21 +5419,136 @@ void BufferCache::ApplyEagerReadbacks(uint64_t vaddr, uint64_t size, bool wait) 
 	RecomputeEagerBounds();
 }
 
-bool BufferCache::IssueEagerReadbacks(bool advance_clock) {
+void BufferCache::PrefetchPeriodicReadbacks() {
+	// Between draws/dispatches, before an already scheduled idle-GPU submission.
+	// Never insert readback commands into an open upload batch.
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_PERF_PREFETCH_PERIODIC_READBACKS");
+		return value == nullptr ? Common::EnvRead::ResourcePools() : value[0] == '1' && value[1] == '\0';
+	}();
+	if (!enabled || m_upload_batch.active || m_hot_reads.empty()) return;
+	const bool issued = IssueEagerReadbacks(EagerPass::Periodic);
+	if (Common::EnvRead::PerfLines()) {
+		static thread_local uint64_t attempts = 0, issues = 0;
+		++attempts;
+		if (issued) ++issues;
+		if ((issued && issues == 1) || attempts % 256 == 0) {
+			std::fprintf(stderr, "PERF periodic_readback attempts=%llu issued=%llu pending=%zu\n",
+			             static_cast<unsigned long long>(attempts), static_cast<unsigned long long>(issues),
+			             m_eager_readbacks.size());
+		}
+	}
+}
+
+void BufferCache::PrefetchSrtReadbacks() {
+	// Only immediately before an existing IdleEarly submit. Never add a flush or
+	// wait for a speculative source. Reuse normal eager tracking and publication.
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_PERF_SRT_PREFETCH");
+		return value == nullptr ? Common::EnvRead::ResourcePools() : value[0] == '1' && value[1] == '\0';
+	}();
+	static const bool trace = [] {
+		const char* v = std::getenv("KYTY_TRACE_SRT_DECISIONS");
+		return v == nullptr ? Common::SlowFrame::Threshold() != 0u : v[0] == '1' && v[1] == '\0';
+	}();
+	if (trace && Common::SlowFrame::t_exec) {
+		if (!srt_trace) srt_trace = std::make_unique<SrtPassTrace>();
+		const char* state = !enabled ? "disabled" : m_upload_batch.active ? "batch" :
+							m_in_eager_readbacks ? "nested" : m_hot_reads.empty() ? "empty" : "clean_all";
+		srt_trace->Begin(this, m_scheduler.CurrentTick(), m_scheduler.GetMasterSemaphore().KnownGpuTick(),
+						 m_hot_clock, m_hot_reads, state);
+	}
+	if (!enabled || m_upload_batch.active || m_in_eager_readbacks || m_hot_reads.empty()) return;
+	const bool issued = IssueEagerReadbacks(EagerPass::Srt);
+	if (Common::EnvRead::PerfLines()) {
+		static thread_local uint64_t attempts = 0, issues = 0;
+		++attempts;
+		if (issued) ++issues;
+		if (attempts == 1 || (issued && issues == 1) || attempts % 128 == 0) {
+			std::fprintf(stderr, "PERF srt_prefetch attempts=%llu issued=%llu pending=%zu\n",
+			             static_cast<unsigned long long>(attempts), static_cast<unsigned long long>(issues),
+			             m_eager_readbacks.size());
+		}
+	}
+}
+
+bool BufferCache::IssueEagerReadbacks(EagerPass pass) {
 	if (m_in_eager_readbacks) return false;
 	m_in_eager_readbacks = true;
 	ApplyEagerReadbacks(0, 0, false);
-	if (advance_clock) ++m_hot_clock;
+	if (pass == EagerPass::Collector) ++m_hot_clock;
 	if (m_hot_reads.empty() || m_hot_min_start >= m_hot_max_end ||
 	    !m_gpu_modified_ranges.Intersects(m_hot_min_start, m_hot_max_end - m_hot_min_start)) {
 		m_in_eager_readbacks = false;
 		return false;
 	}
-	bool issued = false;
-	for (const auto& hot: m_hot_reads) {
-		if (hot.hits < 2u || m_hot_clock - hot.last_use > 256u) continue;
-		if (!m_gpu_modified_ranges.Intersects(hot.start, hot.end - hot.start)) continue;
-		if (m_eager_starts.contains(hot.start)) continue;
+	// At most four 64 KiB windows per opportunistic pass. Leave ordinary slice
+	// and collector budgets unchanged. All paths share pending-copy tracking,
+	// priority publication and the checks for newer GPU writes.
+	const bool srt = pass == EagerPass::Srt;
+	auto* trace = srt && Common::SlowFrame::t_exec && srt_trace && srt_trace->owner == this ? srt_trace.get() : nullptr;
+	if (trace) trace->stop = "scanned";
+	const bool periodic = pass == EagerPass::Periodic || srt;
+	const auto count = m_hot_reads.size();
+	size_t index = periodic ? m_scheduler.CurrentTick() % count : 0;
+	unsigned issued = 0;
+	for (size_t visited = 0; visited < count; ++visited) {
+		if (periodic && (issued >= (srt ? 1u : 4u) || m_eager_readbacks.size() >= 16u)) {
+			if (trace) trace->stop = issued ? "quota" : "queue";
+			break;
+		}
+		auto* slot = trace && index < trace->count ? &trace->slots[index] : nullptr;
+		const auto note = [slot](const char* result) {
+			if (slot) slot->result = result;
+		};
+		const auto& hot = m_hot_reads[index];
+		if (++index == count) index = 0;
+		if (srt && (hot.srt_tick == 0 || m_scheduler.CurrentTick() - hot.srt_tick > 4096u)) {
+			note(hot.srt_tick == 0 ? "no_srt" : "expired");
+			continue;
+		}
+		if (hot.hits < (periodic && !srt ? 3u : 2u) || m_hot_clock - hot.last_use > (periodic ? 8u : 256u)) {
+			note(hot.hits < 2u ? "hits" : "age");
+			continue;
+		}
+		if (!m_gpu_modified_ranges.Intersects(hot.start, hot.end - hot.start)) {
+			note("clean");
+			continue;
+		}
+		if (m_eager_starts.contains(hot.start)) {
+			note("pending");
+			continue;
+		}
+		if (srt) {
+			// One 64 KiB window, fully backed by one buffer, no pending writer.
+			// A recycled or joined buffer may be newer than the granule's write.
+			if (HasBarPendingOverlap(hot.start, hot.end)) {
+				note("bar");
+				continue;
+			}
+			const auto writer = GranuleWriteTick(WriteTickKey(hot.start));
+			const auto known  = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+			if (!writer || *writer == 0 || *writer > known) {
+				note("writer");
+				continue;
+			}
+			auto owner = m_buffers.upper_bound(hot.start);
+			if (owner == m_buffers.begin()) {
+				note("owner");
+				continue;
+			}
+			auto& src = m_slot_buffers[(--owner)->second];
+			if (src.CpuAddress() + src.Size() < hot.end) {
+				note("span");
+				continue;
+			}
+			const auto handle = reinterpret_cast<uint64_t>(static_cast<VkBuffer>(src.Handle()));
+			const auto ready = m_buffer_ready_tick.find(handle);
+			if (ready == m_buffer_ready_tick.end() || ready->second == 0 || ready->second > known) {
+				note("ready");
+				continue;
+			}
+		}
 		bool any = false;
 		std::vector<std::pair<uint64_t, uint64_t>> bytes;
 		m_gpu_modified_ranges.ForEachInRange(hot.start, hot.end - hot.start,
@@ -5030,7 +5561,10 @@ bool BufferCache::IssueEagerReadbacks(bool advance_clock) {
 			const auto finish = std::min(buffer.CpuAddress() + buffer.Size(), hot.end);
 			if (start < finish && DownloadBufferMemory<true>(buffer, start, finish - start)) any = true;
 		}
-		if (!any) continue;
+		if (!any) {
+			note("no_copy");
+			continue;
+		}
 		auto done = std::make_shared<std::atomic_bool>(false);
 		m_scheduler.DeferPriorityOperation([done] { done->store(true, std::memory_order_release); });
 		m_eager_starts.insert(hot.start);
@@ -5039,10 +5573,11 @@ bool BufferCache::IssueEagerReadbacks(bool advance_clock) {
 		                             .bytes = std::move(bytes)});
 		if (hot.start < m_eager_min_start) m_eager_min_start = hot.start;
 		if (hot.end > m_eager_max_end) m_eager_max_end = hot.end;
-		issued = true;
+		note("issued");
+		++issued;
 	}
 	m_in_eager_readbacks = false;
-	return issued;
+	return issued != 0;
 }
 
 // Three skips in the bookkeeping of obtained buffers, each leaving every answer as without it:
@@ -5949,7 +6484,7 @@ void BufferCache::RunGarbageCollector() {
 			range.refused = true;
 		}
 	}
-	IssueEagerReadbacks();
+	IssueEagerReadbacks(EagerPass::Collector);
 	const auto tick = m_gc_tick++;
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
