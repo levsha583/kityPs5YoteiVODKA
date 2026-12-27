@@ -293,7 +293,19 @@ std::vector<RecycledImage>                g_recycled; // oldest first
 uint64_t                                  g_recycled_bytes = 0;
 std::unordered_map<VkImage, RecycleKey>   g_recyclable; // live images created through CreateImage with a plain create info
 constexpr size_t RecycleMaxViewsPerImage = 16;
-std::unordered_map<VkImage, std::vector<std::pair<GraphicContext::RecycledImageViewKey, vk::ImageView>>> g_recycled_views;
+struct ParkedView77 {
+	GraphicContext::RecycledImageViewKey first;
+	vk::ImageView second;
+	bool extra;
+};
+std::unordered_map<VkImage, std::vector<ParkedView77>> g_recycled_views;
+
+// Called with g_recycle_mutex held. The extent selects a retention budget only.
+// Lookup still requires the very same live image and the complete original key.
+Raw70::ViewStats77* ViewPool77(const RecycleKey& owner, const GraphicContext::RecycledImageViewKey& key) {
+	return Raw70::ViewTarget77(owner.extent.width, owner.extent.height, owner.extent.depth,
+	                           static_cast<uint32_t>(owner.format), key.format, key.usage);
+}
 std::atomic<uint64_t>                     g_recycle_hits {0}, g_recycle_parks {0}, g_recycle_destroys {0};
 
 // Only plain create infos (no pNext chain, exclusive, optimal tiling, undefined initial layout) are recycled.
@@ -883,11 +895,26 @@ void GraphicContext::TrimRecycledImages() {
 vk::ImageView GraphicContext::TakeRecycledImageView(vk::Image image, const RecycledImageViewKey& key) {
 	if (image == nullptr) return nullptr;
 	std::lock_guard lock(g_recycle_mutex);
-	const auto it = g_recycled_views.find(static_cast<VkImage>(image));
-	if (it == g_recycled_views.end()) return nullptr;
+	const auto vk_img = static_cast<VkImage>(image);
+	Raw70::ViewStats77* stats = nullptr;
+	if (Raw70::View77()) {
+		const auto owner = g_recyclable.find(vk_img);
+		Raw70::unpooled77 = owner == g_recyclable.end();
+		if (Raw70::unpooled77) return nullptr;
+		stats = ViewPool77(owner->second, key);
+	}
+	const auto it = g_recycled_views.find(vk_img);
+	if (it == g_recycled_views.end()) {
+		if (stats) stats->empty.Add();
+		return nullptr;
+	}
 	auto& vec = it->second;
 	for (size_t i = 0; i < vec.size(); ++i) {
 		if (vec[i].first == key) {
+			if (stats) {
+				stats->hit.Add();
+				if (vec[i].extra) stats->extra_hit.Add();
+			}
 			const vk::ImageView view = vec[i].second;
 			vec[i] = vec.back();
 			vec.pop_back();
@@ -895,6 +922,7 @@ vk::ImageView GraphicContext::TakeRecycledImageView(vk::Image image, const Recyc
 			return view;
 		}
 	}
+	if (stats) stats->mismatch.Add();
 	return nullptr;
 }
 
@@ -902,13 +930,23 @@ bool GraphicContext::ParkRecycledImageView(vk::Image image, const RecycledImageV
 	if (image == nullptr || view == nullptr) return false;
 	std::lock_guard lock(g_recycle_mutex);
 	const auto vk_img = static_cast<VkImage>(image);
-	if (!g_recyclable.contains(vk_img)) return false;
+	const auto owner = g_recyclable.find(vk_img);
+	if (owner == g_recyclable.end()) return false;
+	auto* stats = ViewPool77(owner->second, key);
 	auto& vec = g_recycled_views[vk_img];
-	if (vec.size() >= RecycleMaxViewsPerImage) return false;
+	const bool extra = vec.size() >= RecycleMaxViewsPerImage;
+	if (extra && (stats != &Raw70::view832 || vec.size() >= RecycleMaxViewsPerImage + 8)) {
+		if (stats) stats->full.Add();
+		return false;
+	}
 	for (const auto& entry: vec) {
 		if (entry.first == key) return false;
 	}
-	vec.emplace_back(key, view);
+	vec.push_back({key, view, extra});
+	if (stats) {
+		stats->parked.Add();
+		if (extra) stats->extra_parked.Add();
+	}
 	return true;
 }
 

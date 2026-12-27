@@ -7,6 +7,8 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 
+#include "graphics/host_gpu/renderer/perfCounters.h"
+
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -440,6 +442,8 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 	rkey.usage        = static_cast<uint32_t>(static_cast<vk::ImageUsageFlags::MaskType>(usage.usage));
 	rkey.min_lod_bits = (normalized.min_lod != 0) ? std::bit_cast<uint32_t>(min_lod.minLod) : 0u;
 	rkey.has_min_lod  = (normalized.min_lod != 0);
+	auto* stats77 = Raw70::ViewTarget77(image.extent.width, image.extent.height, image.extent.depth,
+	                                     static_cast<uint32_t>(image.format), rkey.format, rkey.usage);
 	vk::ImageView view = m_graphics.TakeRecycledImageView(image.image, rkey);
 	if (view != nullptr) {
 		views.push_back({normalized, view, rkey, true});
@@ -451,6 +455,12 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 		const Common::SlowFrame::Scope slow_view(Common::SlowFrame::CreateView); // KYTY_TRACE_SLOW_FRAMES
 		const StallWatch::DriverCallMark driver_mark(Common::SlowFrame::t_exec); // KYTY_DIAG_STALL_WATCH_DRIVER_MS
 		result = m_graphics.device.createImageView(&create, nullptr, &view);
+	}
+	if (stats77) {
+		const auto elapsed = Common::SlowFrame::NowNs() - slow_t0;
+		if (Raw70::unpooled77) stats77->no_pool.Add();
+		stats77->created.Add();
+		stats77->creation_ns.Add(elapsed);
 	}
 	if (Common::SlowFrame::Threshold() != 0u && Common::SlowFrame::NowNs() - slow_t0 >= 2'000'000u) {
 		std::fprintf(stderr, "SLOW_VIEW ms=%.1f image_format=%d view_format=%d type=%d usage=0x%x levels=%u layers=%u extent=%ux%ux%u views=%zu\n",

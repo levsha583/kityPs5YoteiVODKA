@@ -106,6 +106,37 @@ struct Frame73 {
 	}
 };
 inline thread_local Frame73 frame73;
+
+inline bool View77() {
+	static const bool on = [] {
+		const bool active = Is("KYTY_V77_VIEW", "1");
+		if (active) std::fprintf(stderr, "V77 config wait=0 view=1\n");
+		return active;
+	}();
+	return on;
+}
+inline thread_local bool unpooled77 = false;
+struct ViewStats77 {
+	Counter created, creation_ns, parked, extra_parked, hit, extra_hit, full, no_pool, empty, mismatch;
+	void Report(uint32_t frame, unsigned width) {
+		const auto n = created.Take(), ns = creation_ns.Take(), p = parked.Take(), e = extra_parked.Take();
+		const auto h = hit.Take(), x = extra_hit.Take(), f = full.Take(), u = no_pool.Take();
+		const auto a = empty.Take(), b = mismatch.Take();
+		if (n || ns || p || h || f || u || a || b || e || x)
+			std::fprintf(stderr, "V77 view frame=%u width=%u created=%llu ns=%llu parked=%llu extra_parked=%llu "
+			                     "hit=%llu extra_hit=%llu full=%llu no_pool=%llu empty=%llu mismatch=%llu\n",
+			             frame, width, n, ns, p, e, h, x, f, u, a, b);
+	}
+};
+inline ViewStats77 view832, view256, view2048;
+inline ViewStats77* ViewTarget77(uint32_t w, uint32_t h, uint32_t depth, uint32_t fmt, uint32_t view, uint32_t usage) {
+	if (!View77() || depth != 1) return nullptr;
+	if (w == 832 && h == 468 && fmt == 100 && view == 100 && usage == 0x17) return &view832;
+	if (w == 256 && h == 256 && fmt == 109 && view == 109 && usage == 0x17) return &view256;
+	if (w == 2048 && h == 2048 && fmt == 133 && view == 134 && usage == 0x7) return &view2048;
+	return nullptr;
+}
+
 struct Frame72 {
 	uint32_t frame = 0, requests = 0, same = 0, exact = 0, emitted = 0, slots = 0, sent = 0;
 	uint32_t cached = 0, reused = 0, partial = 0, prev_range = 0, prev_handle = 0, prev_count = 0;
@@ -115,6 +146,11 @@ struct Frame72 {
 		if (frame == n) return;
 		if (frame) {
 			frame73.Report(frame);
+			if (View77()) {
+				view832.Report(frame, 832);
+				view256.Report(frame, 256);
+				view2048.Report(frame, 2048);
+			}
 			frame73 = {};
 			std::fprintf(stderr, "V72 vb frame=%u requests=%u same=%u exact=%u emitted=%u slots=%u sent=%u "
 			             "cached=%u reused=%u partial=%u ranges=%u handles=%u lengths=%u "
