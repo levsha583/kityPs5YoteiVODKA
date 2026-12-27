@@ -520,7 +520,7 @@ public:
 	template <DirtySource source>
 	[[nodiscard]] bool IsModified(uint64_t offset, uint64_t size) const {
 		const auto [start, end] = GetPageRange(m_cpu_addr + offset, size);
-		return GetBits<source>().FirstRangeFrom(start).first < end;
+		return GetBits<source>().AnyInRange(start, end);
 	}
 
 	// apply_protection = false (ReleaseGpuToCpu): the bookkeeping only; the caller applies the protection update itself.
@@ -529,12 +529,12 @@ public:
 		const auto [start, end] = GetPageRange(vaddr, size);
 
 		if constexpr (source == DirtySource::Cpu && enable) {
-			if (RegionBits(m_gpu_dirty, start, end).Any()) {
+			if (m_gpu_dirty.AnyInRange(start, end)) {
 				EXIT("CPU dirty state conflicts with GPU dirty state\n");
 			}
 		}
 		if constexpr (source == DirtySource::Gpu && enable) {
-			if (RegionBits(m_cpu_dirty, start, end).Any()) {
+			if (m_cpu_dirty.AnyInRange(start, end)) {
 				EXIT("GPU dirty state conflicts with CPU dirty state\n");
 			}
 		}
@@ -607,7 +607,7 @@ public:
 	bool ForEachModifiedRange(uint64_t vaddr, uint64_t size, Func&& func, [[maybe_unused]] bool defer_protection = false) {
 		const auto [start, end] = GetPageRange(vaddr, size);
 		auto&      bits         = GetBits<source>();
-		if (bits.FirstRangeFrom(start).first >= end) {
+		if (!bits.AnyInRange(start, end)) {
 			return false;
 		}
 		RegionBits mask(bits, start, end);

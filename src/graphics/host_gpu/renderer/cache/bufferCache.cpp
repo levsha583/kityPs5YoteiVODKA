@@ -318,6 +318,10 @@ void BufferCache::MapTimeWorker() {
 	KYTY_PROFILER_THREAD("BdaMapTime");
 	const uint64_t base  = LibKernel::Memory::GuestBackingBase();
 	const uint64_t total = LibKernel::Memory::GuestBackingSize();
+	// A second granule may already be queued when the first import finishes.
+	// Keep queue order and create its own view, but reuse the import for this aligned span.
+	// Worker-local, non-owning. m_maptime.memories outlives the worker and all its views.
+	std::unordered_map<size_t, vk::DeviceMemory> span_memory;
 	for (;;) {
 		size_t piece = 0;
 		{
@@ -336,14 +340,22 @@ void BufferCache::MapTimeWorker() {
 			constexpr size_t span = 16;
 			if (span > 1) {
 				const size_t   first = granule / span * span;
-				size_t         count = 0;
 				const uint64_t sstart = static_cast<uint64_t>(first) * FallbackChunkBytes;
 				const uint64_t sbytes = std::min<uint64_t>(span * FallbackChunkBytes, total - sstart) & ~uint64_t {0xfff};
 				const bool     perf_on = Common::EnvRead::PerfLines();
 				const auto     t0     = perf_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
-				const auto     memory = sbytes == 0 || !Buffer::CanImportGuestMemory(m_graphics, base + sstart, sbytes)
-				                            ? vk::DeviceMemory {}
-				                            : Buffer::ImportGuestMemory(m_graphics, base + sstart, sbytes);
+				const auto cached = span_memory.find(first);
+				const bool reused = cached != span_memory.end();
+				vk::DeviceMemory memory {};
+				if (reused) {
+					memory = cached->second;
+					if (perf_on) {
+						std::fprintf(stderr, "BDA_SPAN_REUSE bytes=%llu\n", static_cast<unsigned long long>(sbytes));
+					}
+				} else if (sbytes != 0 && Buffer::CanImportGuestMemory(m_graphics, base + sstart, sbytes)) {
+					memory = Buffer::ImportGuestMemory(m_graphics, base + sstart, sbytes);
+					if (memory) span_memory.emplace(first, memory);
+				}
 				std::vector<std::pair<size_t, std::unique_ptr<Buffer>>> views;
 				if (memory) {
 					std::vector<size_t> wanted;
@@ -368,13 +380,14 @@ void BufferCache::MapTimeWorker() {
 				if (memory) {
 					std::scoped_lock lock(m_maptime.mutex);
 					m_maptime.import_us += us;
-					m_maptime.granule_imports++;
-					m_maptime.imported_bytes += sbytes;
-					m_maptime.memories.push_back(memory);
+					if (!reused) {
+						m_maptime.granule_imports++;
+						m_maptime.imported_bytes += sbytes;
+						m_maptime.memories.push_back(memory);
+					}
 					for (auto& view: views) {
 						m_maptime.granule_requested[view.first] = 2;
 						m_maptime.ready.push_back(std::move(view));
-						count++;
 					}
 					continue;
 				}
@@ -1024,7 +1037,48 @@ struct SrtPassTrace {
 	}
 };
 thread_local std::unique_ptr<SrtPassTrace> srt_trace;
+
+bool StallPrefetchEnabled() {
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_PERF_STALL_PREFETCH");
+		return v == nullptr ? Common::EnvRead::ResourcePools() : (v[0] == '1' && v[1] == 0);
+	}();
+	return enabled;
+}
+
+// KYTY_TRACE_COPY_GUARDS observes execution-thread work only. Never use this sample to skip a barrier or wait.
+bool TraceCopyGuards() {
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_TRACE_COPY_GUARDS");
+		return v == nullptr || (v[0] == '1' && v[1] == 0);
+	}();
+	return enabled;
+}
+struct CopyGuardTrace {
+	const void* cache = nullptr;
+	uint64_t tick = 0;
+	bool address_write = false;
+	std::vector<uint64_t> joined;
+	void Begin(const void* owner, uint64_t current) {
+		if (cache == owner && tick == current) return;
+		cache = owner;
+		tick = current;
+		address_write = false;
+		joined.clear();
+	}
+	bool Joined(uint64_t handle) const {
+		for (const auto id: joined) if (id == handle) return true;
+		return false;
+	}
+};
+thread_local CopyGuardTrace copy_guards;
 } // namespace
+
+void BufferCache::TracePossibleAddressWrite() const {
+	if (!TraceCopyGuards()) return;
+	copy_guards.Begin(this, m_scheduler.CurrentTick());
+	copy_guards.address_write = true;
+}
 
 template <bool async>
 bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size,
@@ -1069,6 +1123,18 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
 
+	if constexpr (!async) {
+		if (Raw70::Metrics()) {
+			const auto reason = PerfCurrentReason();
+			if (reason == PerfReason::FaultGpu || reason == PerfReason::Invalidate) {
+				uint64_t moved = 0;
+				for (const auto& copy: copies) moved += copy.size;
+				const bool write = reason == PerfReason::Invalidate;
+				(write ? Raw70::write_bytes72 : Raw70::fault_bytes72).Add(moved);
+				(write ? Raw70::write_copies72 : Raw70::fault_copies72).Add();
+			}
+		}
+	}
 	// A synchronous download copies straight into the imported backing and skips the download ring (above); one it cannot
 	// take, and an asynchronous one, goes down the ring.
 	bool                  direct = false;
@@ -1169,7 +1235,11 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		return v == nullptr || (v[0] == '1' && v[1] == 0);
 	}();
 	const bool trace_fault = trace_candidate && trace_faults && PerfCurrentReason() == PerfReason::FaultGame;
-	const bool trace_request = trace_fault || (trace_candidate && PerfCurrentReason() == PerfReason::SrtWalker);
+	const bool trace_srt = trace_candidate && PerfCurrentReason() == PerfReason::SrtWalker;
+	const bool guards = trace_candidate && TraceCopyGuards() &&
+	                    (trace_srt || trace_fault || PerfCurrentReason() == PerfReason::Invalidate ||
+	                     PerfCurrentReason() == PerfReason::FaultGpu);
+	const bool trace_request = trace_fault || trace_srt || guards;
 	struct Source {
 		uint64_t bytes = 0, granule = 0, range = 0;
 		bool gap = false, range_gap = false, pending = false;
@@ -1225,11 +1295,20 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	} else {
 		const auto              tick       = m_scheduler.CurrentTick();
 		const bool              trace_dl   = DownloadWaitTrace::Enabled();
+		bool joined_owner = false, possible_address_write = false;
+		int priority_state = -1;
+		if (guards) {
+			copy_guards.Begin(this, tick);
+			joined_owner = copy_guards.Joined(reinterpret_cast<uint64_t>(static_cast<VkBuffer>(buffer.Handle())));
+			possible_address_write = copy_guards.address_write;
+			priority_state = m_scheduler.TracePriorityState(tick);
+		}
 		const auto known_before = trace_request ? m_scheduler.GetMasterSemaphore().KnownGpuTick() : 0;
-		const auto wait_start = (trace_dl || trace_request) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+		const bool learn = request_size && request_size <= 65536u && StallPrefetchEnabled();
+		const auto wait_start = (trace_dl || trace_request || learn) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 		SyncTimeline::SiteScope timeline_site(SyncTimeline::Site::Copy); // KYTY_TRACE_SYNC_TIMELINE
 		m_scheduler.Wait(tick);
-		const auto waited_at = trace_request ? std::chrono::steady_clock::now() : wait_start;
+		const auto waited_at = (trace_request || learn) ? std::chrono::steady_clock::now() : wait_start;
 		m_scheduler.WaitPriorityOperations(tick);
 		const auto priority_at = trace_request ? std::chrono::steady_clock::now() : wait_start;
 		if (trace_dl) {
@@ -1251,6 +1330,11 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			}
 		}
 		publish();
+		// Only annotate an existing window. Never create an entry or change the hit count.
+		if (learn && waited_at - wait_start >= std::chrono::milliseconds(5)) {
+			const auto slot = m_hot_read_index.find(request & ~uint64_t {65535});
+			if (slot != m_hot_read_index.end()) m_hot_reads[slot->second].stall_tick = tick;
+		}
 		if (trace_request) {
 			const auto published_at = std::chrono::steady_clock::now();
 			const auto us = [](auto a, auto b) {
@@ -1258,6 +1342,14 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			};
 			if (us(wait_start, published_at) >= 5000u) {
 				const auto u = [](uint64_t n) { return static_cast<unsigned long long>(n); };
+				if (guards) {
+					std::fprintf(stderr,
+					             "COPY_GUARD presented=%u tick=%llu known=%llu ready=%llu joined=%d address=%d "
+					             "priority=%d pending=%d writer=%llu gap=%d size=%llu copied=%llu scheduler_us=%llu\n",
+					             DebugPresentCount().load(std::memory_order_relaxed), u(tick), u(known_before), u(ready_tick),
+					             int(joined_owner), int(possible_address_write), priority_state, int(window.pending),
+					             u(window.granule), int(window.gap), u(request_size), u(window.bytes), us(wait_start, waited_at));
+				}
 				if (trace_fault) {
 					std::fprintf(stderr,
 					             "FAULT_COPY presented=%u tick=%llu known=%llu ready=%llu size=%llu need=%llu "
@@ -1267,7 +1359,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 					             u(request_size), u(need.bytes), u(window.bytes), u(regions), int(direct), int(need.pending),
 					             int(window.pending), u(need.gap ? 0 : need.granule), u(window.gap ? 0 : window.granule),
 					             us(wait_start, waited_at), us(waited_at, priority_at), us(priority_at, published_at));
-				} else {
+				} else if (trace_srt) {
 					std::fprintf(stderr,
 					             "SRT_COPY presented=%u tick=%llu known=%llu ready=%llu cls=%u request=0x%llx size=%llu "
 					             "need=%llu copied=%llu regions=%llu direct=%d pending=%d window_pending=%d "
@@ -1741,6 +1833,19 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			if (is_write && DropDeadRingBytes(vaddr)) {
 				census.path = RingCensus::Path::DeadRing; // KYTY_TRACE_RING_CENSUS
 				release_gpu_to_cpu();
+				return;
+			}
+			// The page bit can outlive the last dirty byte. Only release a whole
+			// clean page after eager publication, ring and append handling. A clean
+			// fault byte alone says nothing about the rest of its protection page.
+			if (Raw70::Read72() && (reason == PerfReason::FaultGpu || is_write) &&
+			    size && eager_hi > eager_lo && eager_hi - eager_lo == TRACKER_PAGE_SIZE &&
+			    !m_gpu_modified_ranges.Intersects(eager_lo, TRACKER_PAGE_SIZE) &&
+			    !HasPendingReadback(eager_lo, TRACKER_PAGE_SIZE) && !HasBarPendingOverlap(eager_lo, eager_hi)) {
+				(is_write ? Raw70::clean_write72 : Raw70::clean_fault72).Add();
+				census.path = RingCensus::Path::NoCopy;
+				if (is_write) release_gpu_to_cpu();
+				else UnmarkWindow(eager_lo, eager_hi);
 				return;
 			}
 			auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
@@ -3105,6 +3210,29 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 			}
 		}
 	}
+	// A small backward extension must copy the old data into a new owner. Allow the next
+	// forward extensions to reuse that new allocation. Never move a prefix in place here.
+	static const bool reserve_shift = [] {
+		const char* value = std::getenv("KYTY_PERF_SHIFT_RESERVE");
+		return value == nullptr || (value[0] == '1' && value[1] == 0);
+	}();
+	if (reserve_shift && grow_backing && wide_reserve && !prefix && !reserve_bytes &&
+	    span > (32ull << 20u) && span < max_capacity && overlap.first != overlap.last &&
+	    m_scheduler.Active() && !UploadClobberCheck()) {
+		for (auto it = overlap.first; it != overlap.last && it->first <= overlap.begin + spare; ++it) {
+			if (it->first <= overlap.begin) continue;
+			const auto& old = m_slot_buffers[it->second];
+			if (old.Size() < (32ull << 20u) || old.Size() >= span || span - old.Size() > spare ||
+			    (dedicated && old.Size() <= pooled_limit) || old.IsDirect() || !old.Mapped().empty()) continue;
+			const auto handle = reinterpret_cast<uint64_t>(static_cast<VkBuffer>(old.Handle()));
+			const auto ready = m_buffer_ready_tick.find(handle);
+			if (ready != m_buffer_ready_tick.end() && ready->second == m_scheduler.CurrentTick() &&
+			    !HasPendingReadback(overlap.begin, span) && !HasBarPendingOverlap(overlap.begin, overlap.end)) {
+				reserve_bytes = std::min(spare, max_capacity - span);
+			}
+			break;
+		}
+	}
 	const bool sample_join = prefix == nullptr && span >= (16ull << 20u) && overlap.first != overlap.last &&
 	                         Common::SlowFrame::t_exec && Common::SlowFrame::Threshold() != 0u;
 	if (sample_join) ReportJoinBudget("before", m_scheduler.CurrentTick(), span);
@@ -3188,6 +3316,10 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 		if (copy_bytes != 0) {
 			Common::SlowFrame::t_join_owner = &m_scheduler.GetMasterSemaphore();
 			Common::SlowFrame::t_join_tick = m_scheduler.CurrentTick();
+			if (TraceCopyGuards()) {
+				copy_guards.Begin(this, m_scheduler.CurrentTick());
+				copy_guards.joined.push_back(reinterpret_cast<uint64_t>(static_cast<VkBuffer>(buffer.Handle())));
+			}
 		}
 	}
 	Register(id);
@@ -3376,12 +3508,14 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	}
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size = 0;
-	vk::Buffer                  source;
+	vk::Buffer                  source {};
 	uint64_t staging_ns = 0;
 	constexpr auto walk_slot = static_cast<size_t>(DispatchSub::OwUploadWalk);
 	const bool trace_walk = is_written && t_dispatch_sub_on && Common::SlowFrame::t_exec &&
 	                        (caller == UploadCaller::Obtain || caller == UploadCaller::BdaRange) && TraceWrittenWalk();
 	const uint64_t before_walk = trace_walk ? t_dispatch_sub_ns[walk_slot] : 0;
+	const bool trace_upload = Common::SlowFrame::t_exec && Common::EnvRead::PerfLines();
+	uint64_t upload_start = 0;
 	std::optional<DispatchSubTimer> walk_timer(std::in_place, is_written ? DispatchSub::OwUploadWalk : DispatchSub::Count);
 	m_memory_tracker.ForEachUploadRange(
 	    vaddr, size, is_written,
@@ -3390,12 +3524,18 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		    total_size += bytes;
 	    },
 	    [&]() noexcept {
-		    const bool measure = trace_walk && !copies.empty();
-		    const auto start   = measure ? Common::SlowFrame::NowNs() : 0;
-		    source = UploadCopies(buffer, copies, total_size);
-		    if (measure) staging_ns = Common::SlowFrame::NowNs() - start;
+		    if (copies.empty()) return;
+		    const bool measure = trace_walk || trace_upload;
+		    if (measure) upload_start = Common::SlowFrame::NowNs();
+		    source = UploadCopies(buffer, copies, total_size, UploadContext::Tracker);
+		    if (measure) staging_ns = Common::SlowFrame::NowNs() - upload_start;
 	    });
 	walk_timer.reset();
+	// Correlate with SLOW_GPU_FENCE by monotonic time. No logging while tracker locks are held.
+	if (trace_upload && staging_ns >= 5000000) {
+		std::fprintf(stderr, "TRACKER_UPLOAD start_ns=%" PRIu64 " duration_ns=%" PRIu64 " bytes=%" PRIu64 "\n",
+		             upload_start, staging_ns, total_size);
+	}
 	if (trace_walk && t_dispatch_sub_on && t_dispatch_sub_ns[walk_slot] >= before_walk) {
 		static thread_local WrittenWalkTrace trace;
 		trace.Note(DebugPresentCount().load(std::memory_order_relaxed), vaddr, size, caller == UploadCaller::BdaRange,
@@ -3657,7 +3797,7 @@ void BufferCache::CommitUploadBatch(BatchCommit reason) {
 					copies.emplace_back(total_size, buffer.Offset(address), bytes);
 					total_size += bytes;
 				}
-				if (auto source = UploadCopies(buffer, copies, total_size); source) {
+				if (auto source = UploadCopies(buffer, copies, total_size, UploadContext::Batch); source) {
 					RecordBufferUpload(buffer, source, copies);
 				}
 			}
@@ -3755,7 +3895,7 @@ void BufferCache::CommitUploadBatch(BatchCommit reason) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferUploadBytes, total_size);
 			}
 		}
-		if (!source) { flush_pending_uploads(); source = UploadCopies(buffer, copies, total_size); }
+		if (!source) { flush_pending_uploads(); source = UploadCopies(buffer, copies, total_size, UploadContext::Batch); }
 		if (!source) continue;
 		pending_uploads.push_back({source, buffer.Handle(), buffer.Size(), copies});
 	}
@@ -3813,7 +3953,7 @@ void BufferCache::CommitUploadBatch(BatchCommit reason) {
 }
 
 vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> copies,
-                                     uint64_t total_size) {
+                                     uint64_t total_size, UploadContext context) {
 	if (!m_append_windows.empty()) { // D4b step 1 (append windows)
 		for (const auto& copy: copies) AppendNoteUpload(buffer.CpuAddress() + copy.dstOffset, copy.size);
 	}
@@ -3826,7 +3966,15 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 
 	const bool c0_check = UploadClobberCheck(); // KYTY_D6_C0=2/3: the staged bytes are kept (m_c0_staged)
 	if (c0_check) m_c0_staged.clear();
-	auto [mapped, base_offset] = Staging().Map(total_size, 4);
+	// Adapted from Fyzenon's rwwo8/yotei-port 0016. A wait can submit work
+	// and re-enter the tracker while its upload callback still owns regions.
+	// On a busy ring use the existing deferred temporary buffer below.
+	static const bool avoid_tracker_wait = [] {
+		const char* value = std::getenv("KYTY_TRACKER_NO_WAIT");
+		return value == nullptr || value[0] != '0';
+	}();
+	const bool allow_wait = context != UploadContext::Tracker || !avoid_tracker_wait;
+	auto [mapped, base_offset] = Staging().Map(total_size, 4, allow_wait);
 	if (mapped != nullptr) {
 		if (AsyncHostCopy::Enabled() && !c0_check && Staging().IsCoherent()) {
 			thread_local std::vector<AsyncHostCopy::CopyItem> job_copies;
@@ -3862,6 +4010,13 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 		return Staging().Handle();
 	}
 
+	if (!allow_wait && Common::EnvRead::PerfLines()) {
+		static thread_local uint64_t fallbacks = 0;
+		++fallbacks;
+		if ((fallbacks & (fallbacks - 1)) == 0) {
+			std::fprintf(stderr, "TRACKER_TEMP count=%" PRIu64 " bytes=%" PRIu64 "\n", fallbacks, total_size);
+		}
+	}
 	if (Common::StartupTrace::Enabled()) Common::StartupTrace::Add(Common::StartupTrace::Counter::BufferUploadTemp, 0);
 	auto temporary = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Upload, 0,
 	                                         vk::BufferUsageFlagBits::eTransferSrc, total_size);
@@ -5067,13 +5222,28 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 
 	auto* upload_ring = &Staging();
 	std::pair<uint8_t*, uint64_t> ring {};
-	if (direct_upload && size <= 256 * 1024 && Common::EnvRead::ResourcePools()) {
+	if (direct_upload && size <= Raw70::DirectLimit() && Common::EnvRead::ResourcePools()) {
 		// Only straight-to-image copies can share the shader stream. Detiling and conversion can themselves
 		// allocate parameters from that stream before recording the read of the uploaded data.
 		ring = Stream().Map(size, 16, false);
-		if (ring.first != nullptr) upload_ring = &Stream();
+		if (ring.first != nullptr) {
+			upload_ring = &Stream();
+			Raw70::stream_bytes.Add(size);
+		}
 	}
-	if (ring.first == nullptr) ring = Staging().Map(size, 16);
+	if (ring.first == nullptr) {
+		const bool trace = Common::SlowFrame::t_exec && Common::EnvRead::PerfLines();
+		const uint64_t start = trace ? Common::SlowFrame::NowNs() : 0;
+		Raw70::stage_bytes.Add(size);
+		ring = Staging().Map(size, 16);
+		if (trace) {
+			const uint64_t ns = Common::SlowFrame::NowNs() - start;
+			if (ns >= 5000000) {
+				std::fprintf(stderr, "IMAGE_STAGE start_ns=%" PRIu64 " duration_ns=%" PRIu64 " bytes=%" PRIu64 "\n",
+				             start, ns, size);
+			}
+		}
+	}
 	uint8_t*   staging       = ring.first;
 	uint64_t   stage_offset  = ring.second;
 	// Upstream 9bcf80bf6: an image larger than the staging ring's free room is staged through a one-time upload
@@ -5476,78 +5646,116 @@ bool BufferCache::IssueEagerReadbacks(EagerPass pass) {
 	if (m_in_eager_readbacks) return false;
 	m_in_eager_readbacks = true;
 	ApplyEagerReadbacks(0, 0, false);
+	const bool srt = pass == EagerPass::Srt;
+	const bool stats = srt && Raw70::Metrics();
+	if (stats) {
+		Raw70::b71_srt_passes.Add();
+		Raw70::b71_srt_found.Add(m_hot_reads.size());
+	}
 	if (pass == EagerPass::Collector) ++m_hot_clock;
 	if (m_hot_reads.empty() || m_hot_min_start >= m_hot_max_end ||
 	    !m_gpu_modified_ranges.Intersects(m_hot_min_start, m_hot_max_end - m_hot_min_start)) {
+		if (stats) Raw70::b71_srt_clean_all.Add(m_hot_reads.size());
 		m_in_eager_readbacks = false;
 		return false;
 	}
 	// At most four 64 KiB windows per opportunistic pass. Leave ordinary slice
 	// and collector budgets unchanged. All paths share pending-copy tracking,
 	// priority publication and the checks for newer GPU writes.
-	const bool srt = pass == EagerPass::Srt;
 	auto* trace = srt && Common::SlowFrame::t_exec && srt_trace && srt_trace->owner == this ? srt_trace.get() : nullptr;
 	if (trace) trace->stop = "scanned";
 	const bool periodic = pass == EagerPass::Periodic || srt;
 	const auto count = m_hot_reads.size();
 	size_t index = periodic ? m_scheduler.CurrentTick() % count : 0;
 	unsigned issued = 0;
-	for (size_t visited = 0; visited < count; ++visited) {
-		if (periodic && (issued >= (srt ? 1u : 4u) || m_eager_readbacks.size() >= 16u)) {
-			if (trace) trace->stop = issued ? "quota" : "queue";
-			break;
+	// Give the entire first scan to SRT. If it used no slot, try one recently
+	// stalled hot window under exactly the same writer, owner and queue checks.
+	const bool retry = srt && StallPrefetchEnabled();
+	bool has_stall = false;
+	for (size_t visited = 0; visited < count || (has_stall && visited < count * 2); ++visited) {
+		const bool fallback = visited >= count;
+		if (fallback && issued) break;
+		const bool quota = periodic && issued >= (srt ? Raw70::SrtQuota() : 4u);
+		// With B's one-copy budget, only inspect the remaining predicates. Never
+		// enqueue a speculative copy, mutate a hint or change the real trace here.
+		const bool shadow = stats && quota && Raw70::SrtQuota() == 1u && !fallback &&
+		                    m_eager_readbacks.size() < 16u;
+		if (periodic && (quota || m_eager_readbacks.size() >= 16u)) {
+			if (trace) trace->stop = quota ? "quota" : "queue";
+			if (stats && !fallback && !shadow) {
+				(quota ? Raw70::b71_srt_quota : Raw70::b71_srt_queue).Add(count - visited);
+			}
+			if (!shadow) break;
+			Raw70::b71_srt_quota.Add();
+			Raw70::b71_srt_shadow_checked.Add();
 		}
-		auto* slot = trace && index < trace->count ? &trace->slots[index] : nullptr;
-		const auto note = [slot](const char* result) {
+		if (stats && !fallback && !shadow) Raw70::b71_srt_visited.Add();
+		auto* slot = !shadow && !fallback && trace && index < trace->count ? &trace->slots[index] : nullptr;
+		const auto note = [&](const char* result, Raw70::Counter& why, Raw70::Counter* skipped = nullptr) {
 			if (slot) slot->result = result;
+			if (stats && !fallback && !shadow) why.Add();
+			if (shadow && skipped) skipped->Add();
 		};
-		const auto& hot = m_hot_reads[index];
+		auto& hot = m_hot_reads[index];
 		if (++index == count) index = 0;
-		if (srt && (hot.srt_tick == 0 || m_scheduler.CurrentTick() - hot.srt_tick > 4096u)) {
-			note(hot.srt_tick == 0 ? "no_srt" : "expired");
+		if (retry) {
+			const bool recent = hot.stall_tick != 0 && m_scheduler.CurrentTick() - hot.stall_tick <= 4096u;
+			has_stall |= recent;
+			if (fallback && !recent) continue;
+		}
+		if (srt && !fallback && (hot.srt_tick == 0 || m_scheduler.CurrentTick() - hot.srt_tick > 4096u)) {
+			note(hot.srt_tick == 0 ? "no_srt" : "expired",
+			     hot.srt_tick == 0 ? Raw70::b71_srt_no_srt : Raw70::b71_srt_expired,
+			     hot.srt_tick == 0 ? &Raw70::b71_shadow_no_srt : &Raw70::b71_shadow_expired);
 			continue;
 		}
 		if (hot.hits < (periodic && !srt ? 3u : 2u) || m_hot_clock - hot.last_use > (periodic ? 8u : 256u)) {
-			note(hot.hits < 2u ? "hits" : "age");
+			note(hot.hits < 2u ? "hits" : "age",
+			     hot.hits < 2u ? Raw70::b71_srt_hits : Raw70::b71_srt_age,
+			     hot.hits < 2u ? &Raw70::b71_shadow_hits : &Raw70::b71_shadow_age);
 			continue;
 		}
 		if (!m_gpu_modified_ranges.Intersects(hot.start, hot.end - hot.start)) {
-			note("clean");
+			note("clean", Raw70::b71_srt_clean, &Raw70::b71_shadow_clean);
 			continue;
 		}
 		if (m_eager_starts.contains(hot.start)) {
-			note("pending");
+			note("pending", Raw70::b71_srt_pending, &Raw70::b71_shadow_pending);
 			continue;
 		}
 		if (srt) {
-			// One 64 KiB window, fully backed by one buffer, no pending writer.
+			// Each 64 KiB window must be fully backed by one buffer, with no pending writer.
 			// A recycled or joined buffer may be newer than the granule's write.
 			if (HasBarPendingOverlap(hot.start, hot.end)) {
-				note("bar");
+				note("bar", Raw70::b71_srt_bar, &Raw70::b71_shadow_bar);
 				continue;
 			}
 			const auto writer = GranuleWriteTick(WriteTickKey(hot.start));
 			const auto known  = m_scheduler.GetMasterSemaphore().KnownGpuTick();
 			if (!writer || *writer == 0 || *writer > known) {
-				note("writer");
+				note("writer", Raw70::b71_srt_writer, &Raw70::b71_shadow_writer);
 				continue;
 			}
 			auto owner = m_buffers.upper_bound(hot.start);
 			if (owner == m_buffers.begin()) {
-				note("owner");
+				note("owner", Raw70::b71_srt_owner, &Raw70::b71_shadow_owner);
 				continue;
 			}
 			auto& src = m_slot_buffers[(--owner)->second];
 			if (src.CpuAddress() + src.Size() < hot.end) {
-				note("span");
+				note("span", Raw70::b71_srt_span, &Raw70::b71_shadow_span);
 				continue;
 			}
 			const auto handle = reinterpret_cast<uint64_t>(static_cast<VkBuffer>(src.Handle()));
 			const auto ready = m_buffer_ready_tick.find(handle);
 			if (ready == m_buffer_ready_tick.end() || ready->second == 0 || ready->second > known) {
-				note("ready");
+				note("ready", Raw70::b71_srt_ready, &Raw70::b71_shadow_ready);
 				continue;
 			}
+		}
+		if (shadow) {
+			Raw70::b71_srt_shadow_ok.Add();
+			continue;
 		}
 		bool any = false;
 		std::vector<std::pair<uint64_t, uint64_t>> bytes;
@@ -5562,7 +5770,7 @@ bool BufferCache::IssueEagerReadbacks(EagerPass pass) {
 			if (start < finish && DownloadBufferMemory<true>(buffer, start, finish - start)) any = true;
 		}
 		if (!any) {
-			note("no_copy");
+			note("no_copy", Raw70::b71_srt_no_copy);
 			continue;
 		}
 		auto done = std::make_shared<std::atomic_bool>(false);
@@ -5573,7 +5781,17 @@ bool BufferCache::IssueEagerReadbacks(EagerPass pass) {
 		                             .bytes = std::move(bytes)});
 		if (hot.start < m_eager_min_start) m_eager_min_start = hot.start;
 		if (hot.end > m_eager_max_end) m_eager_max_end = hot.end;
-		note("issued");
+		// Any successful prefetch consumes this hint. New writes still go
+		// through ApplyEagerReadbacks and the normal synchronous fallback.
+		if (fallback && Common::EnvRead::PerfLines()) {
+			std::fprintf(stderr, "STALL_PREFETCH tick=%llu previous=%llu hits=%u\n",
+			             static_cast<unsigned long long>(m_scheduler.CurrentTick()),
+			             static_cast<unsigned long long>(hot.stall_tick), hot.hits);
+		}
+		hot.stall_tick = 0;
+		note("issued", Raw70::b71_srt_issued);
+		if (stats && fallback) Raw70::b71_srt_fallback_issued.Add();
+		if (srt && issued > 0) Raw70::srt_extra.Add();
 		++issued;
 	}
 	m_in_eager_readbacks = false;
@@ -6197,6 +6415,55 @@ std::pair<uint64_t, uint64_t> BufferCache::ReadRange(Buffer& buffer, uint64_t va
 	const uint64_t lo     = std::max<uint64_t>(start, vaddr > win ? (vaddr - win) & ~uint64_t {0xfff} : uint64_t {0});
 	const uint64_t hi     = std::min<uint64_t>(end, (vaddr + size + win + uint64_t {0xfff}) & ~uint64_t {0xfff});
 	if (!(lo < hi && lo <= vaddr && vaddr + size <= hi)) return {vaddr, vaddr + size};
+	if (no_bar && Raw70::Batch73() && !Raw70::Read72() && size && size <= TRACKER_PAGE_SIZE) {
+		const auto reason = PerfCurrentReason();
+		if (reason == PerfReason::FaultGpu || reason == PerfReason::Invalidate) {
+			// One synchronous staging download, including adjacent dirty runs of this buffer.
+			// Never wait on a new writer for speculation. Existing readback and BAR owners win.
+			Raw70::considered73.Add();
+			const auto done = m_scheduler.GetMasterSemaphore().KnownGpuTick();
+			constexpr uint64_t granule = 65536;
+			const auto eligible = [&](uint64_t a, uint64_t b) {
+				if (!m_gpu_modified_ranges.Intersects(a, b - a)) return false;
+				const auto tick = GranuleWriteTick(WriteTickKey(a));
+				return tick && *tick && *tick <= done && !HasBarPendingOverlap(a, b) &&
+				       !HasPendingReadback(a, b - a);
+			};
+			uint64_t left = lo, right = hi;
+			for (unsigned i = 0; i < 2 && left > start; ++i) {
+				const auto a = std::max(start, Common::AlignDown(left - 1, granule));
+				if (!eligible(a, left)) break;
+				left = a;
+			}
+			for (unsigned i = 0; i < 2 && right < end; ++i) {
+				const auto b = std::min(end, Common::AlignUp(right + 1, granule));
+				if (!eligible(right, b)) break;
+				right = b;
+			}
+			if (left < lo || right > hi) {
+				Raw70::expanded73.Add();
+				Raw70::extra73.Add((lo - left) + (right - hi));
+				return {left, right};
+			}
+		}
+	}
+	if (no_bar && Raw70::Read72() && size && size <= TRACKER_PAGE_SIZE) {
+		const auto reason = PerfCurrentReason();
+		// A sparse access can fault on an unrelated dirty part of the same page.
+		// Keep all dirty bytes of the requested page and nearby 64 KiB granule.
+		// Do not prefetch distant neighbours in this case. Future faults on those
+		// pages still see their existing ownership bits and pending-copy guards.
+		if ((reason == PerfReason::FaultGpu || reason == PerfReason::Invalidate) &&
+		    !m_gpu_modified_ranges.Intersects(vaddr, size)) {
+			const auto first = std::max(lo, Common::AlignDown(vaddr, uint64_t {65536}));
+			const auto last = std::min(hi, Common::AlignUp(vaddr + size, uint64_t {65536}));
+			if ((first > lo || last < hi) && first <= vaddr && last >= vaddr + size &&
+			    !HasBarPendingOverlap(first, last) && !HasPendingReadback(first, last - first)) {
+				(reason == PerfReason::Invalidate ? Raw70::narrow_write72 : Raw70::narrow_fault72).Add();
+				return {first, last};
+			}
+		}
+	}
 	if (no_bar) return {lo, hi}; // no mapping reads: tuned staging window
 	const auto ready = m_buffer_ready_tick.find(reinterpret_cast<uint64_t>(static_cast<VkBuffer>(buffer.Handle())));
 	if (ready == m_buffer_ready_tick.end()) return {lo, hi};

@@ -82,6 +82,15 @@ public:
 	void                      DeferOperation(Common::UniqueFunction<void>&& operation);
 	void                      DeferPriorityOperation(Common::UniqueFunction<void>&& operation);
 	[[nodiscard]] bool        HasPendingPriorityOperations();
+	// Diagnostic snapshot only. Avoid delaying submission if the completion thread owns the lock.
+	// -1 busy, 0 empty, 1 earlier completions only, 2 active or queued at the open tick or later.
+	[[nodiscard]] int TracePriorityState(uint64_t tick) {
+		std::unique_lock lock(m_operation_mutex, std::try_to_lock);
+		if (!lock.owns_lock()) return -1;
+		if ((m_priority_active && m_priority_active_tick >= tick) ||
+		    (!m_priority_operations.empty() && m_priority_operations.back().tick >= tick)) return 2;
+		return (m_priority_active || !m_priority_operations.empty()) ? 1 : 0;
+	}
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
 
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }

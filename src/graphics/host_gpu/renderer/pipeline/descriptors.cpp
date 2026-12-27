@@ -6161,19 +6161,65 @@ static_assert(std::is_trivially_copyable_v<CommitPacketHeader> && sizeof(CommitP
 
 // On the record worker (or on the GPU thread when its commands go straight to the driver): the calls of the old
 // commit, in the same order.
-void RunCommitPacket(const void* blob) {
+template <bool Push, bool Bind>
+void ReplayCommit73(const void* blob) {
 	CommitPacketHeader header;
 	std::memcpy(&header, blob, sizeof(header));
 	const auto* data = static_cast<const uint8_t*>(blob) + sizeof(header);
-	if (header.push_bytes != 0) {
+	if (Push && header.push_bytes != 0) {
 		header.buffer.pushConstants(header.layout, header.push_stages, 0, header.push_bytes, data);
 	}
+	if constexpr (!Bind) return;
 	if (header.descriptor_bytes != 0) {
 		// The C entry points: Vulkan-Hpp's templated overloads would take a pointer argument by reference and pass the
 		// address of the pointer.
-		const auto* descriptors = static_cast<const void*>(data + header.push_bytes);
-		if (!header.set && header.heap_layout) { // the record packets: the recording thread's set
+		const auto* descriptors = static_cast<const void*>(data + (Push ? header.push_bytes : 0u));
+		if (!header.set && header.heap_layout) {
 			EXIT_IF(header.heap_context == nullptr);
+			// The B trace had zero reuse. Compare the last key only for measurement,
+			// without retaining or rebinding any previously allocated descriptor set.
+			if (Raw70::Metrics() && Raw70::Packets()) {
+				struct Probe {
+					CommitPacketHeader key {};
+					std::array<uint8_t, 1024> bytes {};
+				};
+				static thread_local Probe last;
+				auto& k = last.key;
+				if (!header.heap_tick || !header.heap_layout_id || header.descriptor_bytes > last.bytes.size()) {
+					Raw70::b71_sets_ineligible.Add();
+				} else {
+					Raw70::attempts.Add();
+					const auto reason = [&]() -> const char* {
+						if (!k.heap_tick) { Raw70::b71_sets_cold.Add(); return "cold"; }
+						if (k.heap_tick != header.heap_tick) { Raw70::b71_sets_tick.Add(); return "tick"; }
+						if (k.buffer != header.buffer) { Raw70::b71_sets_cmd.Add(); return "cmd"; }
+						if (k.heap_context != header.heap_context || k.device != header.device) { Raw70::b71_sets_context.Add(); return "context"; }
+						if (k.heap_layout_id != header.heap_layout_id) { Raw70::b71_sets_generation.Add(); return "generation"; }
+						if (k.heap_layout != header.heap_layout || k.layout != header.layout) { Raw70::b71_sets_layout.Add(); return "layout"; }
+						if (k.bind_point != header.bind_point) { Raw70::b71_sets_bind_point.Add(); return "bind_point"; }
+						if (k.push_template != header.push_template) { Raw70::b71_sets_update_template.Add(); return "update_template"; }
+						if (k.descriptor_bytes != header.descriptor_bytes) { Raw70::b71_sets_size.Add(); return "size"; }
+						if (std::memcmp(last.bytes.data(), descriptors, header.descriptor_bytes) != 0) { Raw70::b71_sets_payload.Add(); return "payload"; }
+						Raw70::b71_sets_same.Add();
+						return "same";
+					}();
+					static thread_local unsigned samples = 0;
+					if (samples < 8) {
+						++samples;
+						uint32_t digest = 2166136261u;
+						for (uint32_t i = 0; i < header.descriptor_bytes; ++i)
+							digest = (digest ^ static_cast<const uint8_t*>(descriptors)[i]) * 16777619u;
+						std::fprintf(stderr, "B71 key tick=%llu generation=%llu point=%u bytes=%u payload=%08x "
+						             "prev_tick=%llu prev_generation=%llu reason=%s reuse=off\n",
+						             static_cast<unsigned long long>(header.heap_tick),
+						             static_cast<unsigned long long>(header.heap_layout_id), unsigned(header.bind_point),
+						             header.descriptor_bytes, digest, static_cast<unsigned long long>(k.heap_tick),
+						             static_cast<unsigned long long>(k.heap_layout_id), reason);
+					}
+					k = header;
+					std::memcpy(last.bytes.data(), descriptors, header.descriptor_bytes);
+				}
+			}
 			header.set = RecordPackets::WorkerHeapCommit(*header.heap_context, header.heap_layout,
 			                                             header.heap_layout_id, header.heap_tick);
 		}
@@ -6181,6 +6227,13 @@ void RunCommitPacket(const void* blob) {
 			VULKAN_HPP_DEFAULT_DISPATCHER.vkUpdateDescriptorSetWithTemplate(
 			    static_cast<VkDevice>(header.device), static_cast<VkDescriptorSet>(header.set),
 			    static_cast<VkDescriptorUpdateTemplate>(header.push_template), descriptors);
+			if (header.bindless_set && Raw70::Packets()) {
+				// Consecutive sets on the exact same pipeline layout, neither has dynamic offsets.
+				const vk::DescriptorSet pair[] = {header.set, header.bindless_set};
+				header.buffer.bindDescriptorSets(header.bind_point, header.layout, 0, 2, pair, 0, nullptr);
+				Raw70::combined.Add();
+				return;
+			}
 			header.buffer.bindDescriptorSets(header.bind_point, header.layout, 0, 1, &header.set, 0, nullptr);
 		} else {
 			VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdPushDescriptorSetWithTemplateKHR(
@@ -6192,6 +6245,8 @@ void RunCommitPacket(const void* blob) {
 		header.buffer.bindDescriptorSets(header.bind_point, header.layout, 1, 1, &header.bindless_set, 0, nullptr);
 	}
 }
+
+void RunCommitPacket(const void* blob) { ReplayCommit73<true, true>(blob); }
 
 // The template entries of the stages' descriptor bindings, in commit order (the order of the old writes).
 void BuildCommitPacketEntries(std::span<PreparedBindings* const>              stages,
@@ -6344,6 +6399,10 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		EXIT_IF(prepared == nullptr || prepared->runtime == nullptr || !*prepared->runtime);
 		const auto& program = *prepared->runtime->program;
 		has_scalar_reads |= !prepared->runtime->resources->specialization_reads.empty();
+		// A binding can be skipped later. Treat this as a possible writer for diagnostics only.
+		if (Common::SlowFrame::t_exec && Common::SlowFrame::Threshold() != 0u && HasUnknownAddressWrites(*prepared)) {
+			m_context.GetBufferCache().TracePossibleAddressWrite();
+		}
 		write_count += std::popcount(program.bindings.descriptor_mask);
 		if (!packet) {
 			for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
@@ -6843,7 +6902,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			if (direct) {
 				RunCommitPacket(out);
 			} else if (batch_state) {
-				CommandRecorder::RecordGraphicsBindings(RunCommitPacket, out, total);
+				CommandRecorder::RecordGraphicsBindings(RunCommitPacket, ReplayCommit73<true, false>,
+				                                        ReplayCommit73<false, true>, out, total,
+				                                        sizeof(header), header.push_bytes);
 			} else {
 				CommandRecorder::CommitCall(RunCommitPacket);
 			}

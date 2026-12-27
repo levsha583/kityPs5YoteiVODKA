@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/perfCounters.h"
+#include "graphics/host_gpu/renderer/debugSample.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
 
@@ -33,6 +34,7 @@ struct Event {
 };
 
 struct Chunk {
+	Raw70::Work72 work {};
 	vk::CommandBuffer  buffer = nullptr;
 	uint32_t           used   = 0;
 	uint32_t           reset  = ChunkQueries; // queries to reset before the next use
@@ -158,6 +160,13 @@ void Resolve(State& s, CommandScheduler& scheduler) {
 			}
 		} else {
 			s.stats.cbs++;
+			const auto& w = chunk.work;
+			if (w.dispatch != 0) {
+				std::fprintf(stderr, "V72 cb f=%u d=%u g=%u i=%u o=%u p=%u sig=%016llx ns=%llu\n",
+				             w.frame, w.dispatch, w.draws, w.indirect, w.ordered, w.paired,
+				             static_cast<unsigned long long>(w.sequence),
+				             static_cast<unsigned long long>(static_cast<double>(end - begin) * s.ns_per_tick));
+			}
 			const uint64_t from = std::max(begin, s.last_end);
 			for (const auto& event: chunk.events) {
 				const uint64_t at = ts(event.query);
@@ -276,6 +285,11 @@ void BeginCommandBuffer(CommandScheduler& scheduler, vk::CommandBuffer buffer) {
 	}
 	s.next_chunk = (index + 1u) % Chunks;
 	buffer.resetQueryPool(s.pool, ChunkBase(index), chunk.reset);
+	if (Raw70::Metrics()) {
+		Raw70::work72 = {};
+		Raw70::work72.frame = DebugPresentCount().load(std::memory_order_relaxed) + 1u;
+		Raw70::work72.buffer = reinterpret_cast<uintptr_t>(static_cast<VkCommandBuffer>(buffer));
+	}
 	chunk.buffer = buffer;
 	chunk.used   = 0;
 	chunk.busy   = true;
@@ -294,6 +308,10 @@ void EndCommandBuffer(vk::CommandBuffer buffer) {
 	}
 	auto& chunk = s.chunks[s.current];
 	buffer.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, s.pool, ChunkBase(s.current) + chunk.used++);
+	if (Raw70::Metrics()) {
+		chunk.work = Raw70::work72;
+		Raw70::work72 = {};
+	}
 	chunk.ended = true;
 }
 

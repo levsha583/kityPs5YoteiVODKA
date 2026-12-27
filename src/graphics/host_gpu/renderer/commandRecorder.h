@@ -67,6 +67,10 @@ void EnqueueCall(void (*call)(const void* blob), const void* blob, size_t bytes)
 // dispatcher, which on the worker go straight to the driver. No other command may be recorded in between.
 [[nodiscard]] void* ReserveCall(vk::CommandBuffer buffer, size_t bytes);
 void                CommitCall(void (*call)(const void* blob));
+// Only when the caller has ruled out intervening barriers, timestamps and checkpoints.
+[[nodiscard]] bool RecordDispatchPair(vk::CommandBuffer buffer, vk::Pipeline pipeline,
+                                      uint32_t x, uint32_t y, uint32_t z,
+                                      vk::Buffer indirect = nullptr, vk::DeviceSize offset = 0);
 
 // The record packets (recordPackets.h): whether the commands of `buffer` recorded by the calling thread now are
 // made by the recording thread (the worker runs, `buffer` is routed, the caller is not the worker). No side effects.
@@ -85,7 +89,8 @@ void                CommitCall(void (*call)(const void* blob));
 
 // An ordinary recorder packet ends the batch. The graphics binding packet may be elided
 // when its complete payload is identical to the one already recorded in this buffer.
-void RecordGraphicsBindings(void (*call)(const void*), const void* data, size_t bytes);
+void RecordGraphicsBindings(void (*call)(const void*), void (*push)(const void*), void (*desc)(const void*),
+                            const void* data, size_t bytes, size_t header, size_t constants);
 
 // The record packets: descriptor writes into a set the recording thread binds (the bindless set), from any thread.
 // They are copied (the writes and the infos their type reads) into a queue in call order; the recording side moves the

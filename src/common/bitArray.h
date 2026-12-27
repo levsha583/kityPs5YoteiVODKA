@@ -155,6 +155,21 @@ public:
 
 	[[nodiscard]] constexpr bool Any() const { return !None(); }
 
+	// Test [start, end) without copying the mask or looking for the end of a set run.
+	[[nodiscard]] constexpr bool AnyInRange(size_t start, size_t end) const {
+		if (start >= end || end > N) return false;
+		const size_t first = start / BITS_PER_WORD;
+		const size_t last  = (end - 1) / BITS_PER_WORD;
+		const auto lo = ~uint64_t {0} << (start % BITS_PER_WORD);
+		const auto hi = ~uint64_t {0} >> (BITS_PER_WORD - 1 - (end - 1) % BITS_PER_WORD);
+		if (first == last) return (m_data[first] & lo & hi) != 0;
+		if (((m_data[first] & lo) | (m_data[last] & hi)) != 0) return true;
+		for (size_t i = first + 1; i < last; ++i) {
+			if (m_data[i] != 0) return true;
+		}
+		return false;
+	}
+
 	[[nodiscard]] constexpr Range FirstRangeFrom(size_t start) const {
 		if (start >= N) {
 			return {N, N};

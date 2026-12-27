@@ -104,6 +104,7 @@ public:
 	BufferCache(GraphicContext& graphics, CommandScheduler& scheduler, PageManager& page_manager,
 	            TextureCache& texture_cache);
 	~BufferCache();
+	void TracePossibleAddressWrite() const;
 	KYTY_CLASS_NO_COPY(BufferCache);
 
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
@@ -810,8 +811,9 @@ private:
 	void                   NoteDirectGpuWrite(uint64_t vaddr, uint64_t size, const void* cp_data = nullptr);
 	[[nodiscard]] bool     DropDeadRingBytes(uint64_t vaddr);
 	[[nodiscard]] bool     RingBytesAllDead(uint64_t vaddr); // its verdict without the changes
+	enum class UploadContext { Tracker, Batch };
 	[[nodiscard]] vk::Buffer UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> copies,
-	                                      uint64_t total_size);
+	                                      uint64_t total_size, UploadContext context);
 	[[nodiscard]] bool SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	// found_image (optional): whether an image lies over the range (the obtain memo keeps none of those).
 	[[nodiscard]] bool SyncBufferFromWrittenImage(Buffer& buffer, uint64_t vaddr, uint64_t size, bool* found_image = nullptr);
@@ -831,6 +833,7 @@ private:
 		uint64_t last_use   = 0;
 		uint64_t generation = 0;
 		uint64_t srt_tick   = 0; // last small SRT read, not a completion signal
+		uint64_t stall_tick = 0; // one hint after a slow demand copy, never a readiness test
 	};
 	struct EagerReadback {
 		uint64_t                          start      = 0;

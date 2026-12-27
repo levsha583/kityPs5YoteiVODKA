@@ -347,3 +347,10 @@ ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND
 - BufferCache::CreateBuffer retains bounded forward growth. Preserve the original memory class, visibility barriers and exact-size fallback. Check copy waits and the 64/80 MiB caps before expanding coverage.
 - ShaderPrecompiler and PipelineCache::GetGraphicsPipelineAsync probe a bounded journal window on supported devices. Check both recorded and live stage identities, transfer each exact object at most once, and keep the ordinary path on misses. Job failures are read only after publication. No shader emitter change.
 - Compared ef757ff, a3b624e and 0f90277 on identical warm inputs. The later window transferred 188 objects in the first 2.5 s vs 29 for the middle window. Long graphics creations fell from 11 to 3 over the aligned 150 s. The maximum frame increased from 835.3 to 943.0 ms. Five selected Windows tests passed. See PERFORMANCE.md for limits and measurements. Repeat on independent routes, verify visuals and investigate join waits before widening the window.
+
+### 2026-12-27 · V73 Fast and isolated V76–V77 experiments
+
+- Retain the 74602eb test profile. Changes since 0f90277 include pipeline warmup, guest buffer tracking, vertex rebinding and partial RecordGraphicsBindings updates. Keep WEAVE and V73 Batch off. Two route samples measured 6.58 and 6.94 ms/frame for combined fault_gpu and invalidate. CPU and FPS varied with dispatch load.
+- V76 df1c5a9, BufferCache::ReadMemory. Moving a bounded wait to the caller missed the slow frames. Keep disabled. Reconsider only with evidence of reduced end-to-end latency.
+- V77 f0988ae, GuestGpu::ExecutionThread and WaitForOperations. Earlier notification retained execution ordering. Route p99 reached 219.2 ms. Check when producers publish work before changing wakeups again.
+- V77 3a176f9, Image::FindView and GraphicContext::TakeRecycledImageView / ParkRecycledImageView. Eight extra slots for one image class gave 739 additional-slot hits. Route p99 was 206.4 ms. Repeat only with a reproducible creation stall and full visual checks. See PERFORMANCE.md.

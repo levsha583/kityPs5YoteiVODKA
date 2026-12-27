@@ -732,6 +732,12 @@ struct PipelineCache::ProgramCache {
 		bool                                        indirect_draw_resource_sgprs = false;
 	};
 
+	// The execution thread holds programs_mutex here. Entries live until cache destruction.
+	void AppendPermutation(std::pair<const ProgramKey, SourceEntry>& entry, Permutation&& permutation) {
+		entry.second.permutations.push_back(std::move(permutation));
+		++permutation_counts[static_cast<size_t>(entry.first.stage)];
+	}
+
 	struct ProgramKeyHash {
 		std::size_t operator()(const ProgramKey& key) const {
 			std::size_t hash = static_cast<std::size_t>(key.stage);
@@ -1239,7 +1245,7 @@ struct PipelineCache::ProgramCache {
 						auto append_lock = Common::StallWatchdog::ContendedUniqueLock(
 						    programs_mutex, Common::StallWatchdog::Doing::ProgramsLock,
 						    Common::StallWatchdog::LockId::Programs);
-						entry->second.permutations.push_back(std::move(job.permutation));
+						AppendPermutation(*entry, std::move(job.permutation));
 					}
 					pending_variants.erase(pending_it);
 					async_variant_ready++;
@@ -1365,7 +1371,7 @@ struct PipelineCache::ProgramCache {
 			auto append_lock = Common::StallWatchdog::ContendedUniqueLock(
 			    programs_mutex, Common::StallWatchdog::Doing::ProgramsLock,
 			    Common::StallWatchdog::LockId::Programs); // the resolve thread searches the list under it
-			entry->second.permutations.push_back(std::move(compiled));
+			AppendPermutation(*entry, std::move(compiled));
 		}
 		if (use_reused) {
 			ShaderReuseNoteUsed(reused.compile_ms + (skip_translation ? reused.translate_ms : 0.0));
@@ -1397,10 +1403,7 @@ struct PipelineCache::ProgramCache {
 			Common::StartupTrace::AddMs(Counter::ShaderCompile, materialize_ms + last_compile_ms + last_module_ms);
 		}
 
-		std::array<size_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> counts {};
-		for (const auto& [key, source]: programs) {
-			counts[static_cast<size_t>(key.stage)] += source.permutations.size();
-		}
+		const auto& counts = permutation_counts;
 		// Guest geometry shaders are compiled through the host mesh stage.
 		std::printf("Shaders: VS %zu | PS %zu | CS %zu | GS %zu | LS %zu | HS %zu | TES %zu\n",
 		            counts[static_cast<size_t>(ShaderType::Vertex)],
@@ -1663,6 +1666,7 @@ struct PipelineCache::ProgramCache {
 	}
 
 	std::unordered_map<ProgramKey, SourceEntry, ProgramKeyHash> programs;
+	std::array<size_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> permutation_counts {};
 	ProgramKey                                                  lookup_key;
 	vk::Device                                                  device;
 	GraphicContext&                                             graphics;
@@ -3202,10 +3206,56 @@ PipelineCache::GraphicsPipelineKey PipelineCache::MakeGraphicsPipelineKey(
 	                                   topology, primitive_restart_enable, programs, false);
 }
 
+// Execution-thread trace. Cache entries stay allocated even after eviction.
+// The async worker fills the allocated Pipeline in place, then its unique_ptr
+// moves to the map. Never inspect the worker's object or log an address.
+// H cache/plan, S synchronous creation, R resident, Q queued, P pending,
+// T first use after completion. Count both request and delivery in one frame.
+static void TraceGraphicsDemand(const void* object, char kind, uint32_t frame) {
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_TRACE_GRAPHICS_DEMAND");
+		return Common::EnvRead::PerfLines() && (!v || std::strcmp(v, "1") == 0);
+	}();
+	if (!enabled) return;
+	struct Entry {
+		uint32_t id;
+		uint32_t last;
+	};
+	struct Trace {
+		std::unordered_map<const void*, Entry> ids;
+		uint32_t frame = 0;
+		char data[1001] {};
+		size_t used = 0;
+		void Flush() {
+			if (!used) return;
+			data[used] = 0;
+			std::fprintf(stderr, "GFX_DEMAND presented=%u items=%s\n", frame, data);
+			used = 0;
+		}
+	};
+	// Flush on the next draw frame. Only analyse completed intervals.
+	static thread_local Trace trace;
+	if (trace.frame != frame || trace.used == sizeof(trace.data) - 1) {
+		trace.Flush();
+		trace.frame = frame;
+	}
+	auto [it, inserted] = trace.ids.try_emplace(object, Entry {static_cast<uint32_t>(trace.ids.size() + 1), frame});
+	if (!inserted && it->second.last == frame && kind != 'T') return;
+	it->second.last = frame;
+	const auto id = it->second.id;
+	if (id > 0xffffu) {
+		if (inserted && id == 0x10000u) std::fprintf(stderr, "GFX_DEMAND_OVERFLOW\n");
+		return;
+	}
+	trace.data[trace.used++] = kind;
+	for (int shift = 12; shift >= 0; shift -= 4) trace.data[trace.used++] = "0123456789abcdef"[(id >> shift) & 15u];
+}
+
 PipelineCache::Pipeline* PipelineCache::TakePlannedPipeline(Pipeline* planned) {
 	PipelineHousekeeping();
 	if (planned == nullptr || planned->pipeline == nullptr) return nullptr;
 	planned->last_used = static_cast<uint32_t>(DebugPresentCount().load());
+	TraceGraphicsDemand(planned, 'H', planned->last_used);
 	return planned;
 }
 
@@ -3492,6 +3542,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 		auto& found     = *iter->second;
 		found.last_used = static_cast<uint32_t>(DebugPresentCount().load());
 		if (found.pipeline == nullptr) RecreateGraphicsPipeline(found, key, vertex_info, ps_input_info, programs);
+		TraceGraphicsDemand(&found, 'H', found.last_used);
 		return found;
 	}
 
@@ -3546,6 +3597,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(
 	EXIT_IF(!inserted);
 	// (Upstream 959bee479 checkpoints the driver cache here; ours saves it with SaveIfDue, m_pipelines_since_save.)
 
+	TraceGraphicsDemand(iter->second.get(), 'S', iter->second->last_used);
 	return *iter->second;
 }
 
@@ -3615,6 +3667,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineAsync(
 		auto& found     = *iter->second;
 		found.last_used = static_cast<uint32_t>(DebugPresentCount().load());
 		if (found.pipeline == nullptr) RecreateGraphicsPipeline(found, key, vertex_info, ps_input_info, programs);
+		TraceGraphicsDemand(&found, 'H', found.last_used);
 		stats.draws++;
 		return &found;
 	}
@@ -3626,6 +3679,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineAsync(
 				job.failed_counted = true;
 				stats.failed++;
 			}
+			if (!complete) TraceGraphicsDemand(job.pipeline.get(), 'P', DebugPresentCount().load(std::memory_order_relaxed));
 			if (failed != nullptr) *failed = complete && job.failed;
 			stats.fallback++;
 			return nullptr;
@@ -3643,6 +3697,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineAsync(
 		auto [iter, inserted] = m_graphics_pipelines.emplace(std::move(key), std::move(finished));
 		pipelines_lock.unlock();
 		EXIT_IF(!inserted);
+		TraceGraphicsDemand(iter->second.get(), 'T', iter->second->last_used);
 		stats.draws++;
 		return iter->second.get();
 	}
@@ -3692,6 +3747,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineAsync(
 				    Common::StallWatchdog::LockId::PipelineCache);
 				auto [iter, inserted] = m_graphics_pipelines.emplace(std::move(key), std::move(ready));
 				EXIT_IF(!inserted);
+				TraceGraphicsDemand(iter->second.get(), 'R', frame);
 				--stats.fallback;
 				++stats.draws;
 				return iter->second.get();
@@ -3704,6 +3760,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineAsync(
 		    Common::StallWatchdog::LockId::PipelineCache);
 		m_table_pending.emplace(std::move(key), job);
 	}
+	TraceGraphicsDemand(job->pipeline.get(), 'Q', DebugPresentCount().load(std::memory_order_relaxed));
 	stats.queued++;
 	m_table_workers->Push([this, job] {
 		if (job->precompile_record) (void)m_precompiler->BeforeCompile(job->precompile.Key());

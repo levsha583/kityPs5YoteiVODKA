@@ -558,6 +558,22 @@ void PerfSamplerStartForResolveThread() {
 // clock, or another thread on the same physical core), the logical CPU it ran on, and the process's page faults and the
 // GPU thread's context switches since the last report (the "slow runs" of 18-19.10).
 void CpuProbeReport() {
+	if (Raw70::Metrics()) {
+		// PerfReport is an execution-queue callback. Measure only this OS thread.
+		FILETIME created {}, exited {}, kernel {}, user {};
+		if (GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) {
+			const auto ticks = [](FILETIME t) { return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
+			const uint64_t cpu = ticks(kernel) + ticks(user);
+			const auto wall = std::chrono::steady_clock::now();
+			static thread_local uint64_t prev_cpu = 0;
+			static thread_local auto prev_wall = wall;
+			const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(wall - prev_wall).count();
+			std::fprintf(stderr, "RAW70 cpu valid=%u cpu_us=%llu wall_us=%llu\n", unsigned(elapsed > 0),
+			             static_cast<unsigned long long>((cpu - prev_cpu) / 10u), static_cast<unsigned long long>(elapsed));
+			prev_cpu = cpu;
+			prev_wall = wall;
+		}
+	}
 	const auto start = std::chrono::steady_clock::now();
 	uint64_t   x     = 12345;
 	for (uint32_t i = 0; i < 400000u; ++i) {

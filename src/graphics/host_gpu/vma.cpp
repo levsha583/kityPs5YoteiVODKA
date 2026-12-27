@@ -2,6 +2,7 @@
 #include "common/slowFrame.h" // KYTY_TRACE_SLOW_FRAMES (diagnostic)
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/guest_gpu/chunkCensus.h"
+#include "graphics/host_gpu/renderer/perfCounters.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #if defined(__clang__)
@@ -259,7 +260,7 @@ VKAPI_ATTR void VKAPI_CALL TimedFreeMemory(VkDevice device, VkDeviceMemory memor
 } // namespace
 
 namespace {
-// A deleted image (with its memory) is kept for up to 2 s (at most 32 images, 512 MiB) and handed to the next creation
+// A deleted image (with its memory) is kept for up to 4 s (256 images, 384 in pd mode, 512 MiB) and handed to the next creation
 // with the same create info instead of destroying one and creating another (the game's 1080p depth buffer and its R32/S8
 // aliases are created and destroyed every frame). The contents of a new image are undefined either way (initial layout
 // Undefined).
@@ -285,7 +286,6 @@ struct RecycledImage {
 	uint64_t                              bytes      = 0;
 	std::chrono::steady_clock::time_point parked;
 };
-constexpr size_t   RecycleMaxImages = 256;
 constexpr uint64_t RecycleMaxBytes  = uint64_t {512} << 20u;
 constexpr auto     RecycleMaxAge    = std::chrono::seconds(4);
 std::mutex                                g_recycle_mutex;
@@ -330,7 +330,7 @@ void TrimRecycled(vk::Device device, VmaAllocator allocator, bool all) {
 	size_t     drop = 0;
 	uint64_t   bytes = g_recycled_bytes;
 	while (drop < g_recycled.size() &&
-	       (all || now - g_recycled[drop].parked > RecycleMaxAge || g_recycled.size() - drop > RecycleMaxImages ||
+	       (all || now - g_recycled[drop].parked > RecycleMaxAge || g_recycled.size() - drop > Raw70::ParkLimit() ||
 	        bytes > RecycleMaxBytes)) {
 		bytes -= g_recycled[drop].bytes;
 		drop++;
@@ -693,6 +693,23 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		}
 	}
 	if (!reused) {
+		if (Raw70::Metrics()) {
+			Raw70::vma_calls.Add();
+			// Recent matching creation parameters on this thread, not resource identity.
+			if (recyclable && relocation == nullptr) {
+				static thread_local RecycleKey recent[64] {};
+				static thread_local size_t used = 0, cursor = 0;
+				for (size_t i = 0; i < used; ++i) {
+					if (recent[i] == key) {
+						Raw70::repeat_shape.Add();
+						break;
+					}
+				}
+				recent[cursor] = key;
+				cursor = (cursor + 1u) % 64u;
+				if (used < 64) ++used;
+			}
+		}
 		const bool trace = Common::SlowFrame::t_exec && Common::SlowFrame::Threshold() != 0u;
 		const auto before_alloc = t_alloc_ns, before_calls = t_allocs;
 		const auto before_create = t_native_image_ns, before_images = t_native_images;

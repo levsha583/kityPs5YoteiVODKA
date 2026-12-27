@@ -175,12 +175,13 @@ public:
 			return;
 		}
 		const auto* previous_upload_owner = std::exchange(s_upload_owner, this);
+		RegionManager* single = nullptr;
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-			const bool summary_clean = !manager->MaybeModified<DirtySource::Cpu>();
-			if (!is_written && summary_clean) {
+			if (!is_written && !manager->MaybeModified<DirtySource::Cpu>()) {
 				return;
 			}
 			manager->lock.lock();
+			if (is_written && bytes == size) single = manager;
 			manager->ForEachModifiedRange<DirtySource::Cpu, true>(manager->GetCpuAddr() + offset,
 			                                                      bytes, range_func);
 			if (!is_written) {
@@ -189,12 +190,17 @@ public:
 		});
 		upload_func();
 		if (is_written) {
-			Iterate<false>(vaddr, size,
-			               [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-				               manager->template ChangeState<DirtySource::Gpu, true>(
-				                   manager->GetCpuAddr() + offset, bytes);
-				               manager->lock.unlock();
-			               });
+			// A single region is still locked and covers the entire validated request.
+			// Keep the multi-region path's lock order and publish writes only after the upload.
+			const auto finish = [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+				manager->template ChangeState<DirtySource::Gpu, true>(manager->GetCpuAddr() + offset, bytes);
+				manager->lock.unlock();
+			};
+			if (single != nullptr) {
+				finish(single, vaddr % TRACKER_REGION_SIZE, size);
+			} else {
+				Iterate<false>(vaddr, size, finish);
+			}
 			if (s_census_hook != nullptr) s_census_hook(vaddr, size, CensusMark, 0);
 		}
 		s_upload_owner = previous_upload_owner;

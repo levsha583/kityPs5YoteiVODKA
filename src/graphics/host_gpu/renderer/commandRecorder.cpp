@@ -86,6 +86,22 @@ struct VertexBinding {
 	bool operator==(const VertexBinding&) const = default;
 };
 
+// The first and last changed slots bound one contiguous vkCmdBindVertexBuffers2 call.
+// Slots outside the patch already have exactly the required buffer, offset and size.
+struct VertexPatch { uint32_t begin, end; };
+template <typename Buffer, typename Size>
+VertexPatch ChangedVertices(const std::vector<VertexBinding>& previous, uint32_t count,
+                            const Buffer* buffers, const Size* offsets, const Size* sizes) {
+	const auto equal = [&](uint32_t i) {
+		return i < previous.size() && previous[i] == VertexBinding {buffers[i], offsets[i], sizes[i]};
+	};
+	if (count == 1 && Raw70::Fast73()) return {equal(0) ? 1u : 0u, 1u};
+	uint32_t begin = 0, end = count;
+	while (begin < end && equal(begin)) ++begin;
+	while (end > begin && equal(end - 1)) --end;
+	return {begin, end};
+}
+
 struct DrawBatch {
 	vk::CommandBuffer buffer;
 	StreamBuffer* stream = nullptr;
@@ -96,11 +112,15 @@ struct DrawBatch {
 	std::optional<IndexBinding> index_binding;
 	std::vector<VertexBinding> vertex_bindings;
 	std::vector<uint8_t> graphics_bindings;
+	size_t graphics_constants = 0;
 	void (*graphics_bindings_call)(const void*) = nullptr;
 
-	void ForgetBindings() {
+	bool after_vertex = false;
+	bool retained_vertex = false;
+	void ForgetBindings(bool keep_vertex = false) {
 		index_binding.reset();
-		vertex_bindings.clear();
+		if (!keep_vertex) vertex_bindings.clear();
+		retained_vertex = keep_vertex && !vertex_bindings.empty();
 		graphics_bindings.clear();
 	}
 };
@@ -111,7 +131,7 @@ std::atomic<uint64_t> g_indirect_batches {0};
 std::atomic<uint64_t> g_batched_draws {0};
 std::atomic<uint32_t> g_largest_batch {0};
 
-void FlushDrawBatch();
+void FlushDrawBatch(Raw70::Counter& reason);
 
 // Why a thread waited for the ring (counted in the RECORD_THREAD line).
 enum class Reason : uint8_t {
@@ -277,7 +297,8 @@ public:
 	// Waits until everything appended is recorded.
 	void Drain(Reason reason) {
 		if (DrawBatchingEnabled()) {
-			FlushDrawBatch();
+			FlushDrawBatch(Raw70::b71_batch_drain);
+			if (std::exchange(t_draw_batch.after_vertex, false)) ++Raw70::frame72.follows_boundary;
 			t_draw_batch.ForgetBindings();
 		}
 		m_drains[static_cast<size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
@@ -301,7 +322,8 @@ public:
 		const bool recording_thread = m_owner.load(std::memory_order_relaxed) == ThreadToken();
 		if (recording_thread) {
 			if (DrawBatchingEnabled()) {
-				FlushDrawBatch();
+				FlushDrawBatch(Raw70::b71_batch_objects);
+				if (std::exchange(t_draw_batch.after_vertex, false)) ++Raw70::frame72.follows_boundary;
 				t_draw_batch.ForgetBindings();
 			}
 			// The record packets: queued descriptor writes may name the object too. Another thread cannot move them;
@@ -694,7 +716,7 @@ void Recorder::Stop() {
 	return g_recorder->Reserve(bytes);
 }
 
-enum class PacketOrder { Boundary, PreserveBindings, DrawBatch };
+enum class PacketOrder { Boundary, PreserveBindings, DrawBatch, Graphics, Index, Vertex, Barrier, Timer, Work };
 
 [[nodiscard]] uint8_t* ReservePacket(size_t bytes, PacketOrder order) {
 	if (order == PacketOrder::DrawBatch) {
@@ -702,9 +724,30 @@ enum class PacketOrder { Boundary, PreserveBindings, DrawBatch };
 		return g_recorder->Reserve(bytes);
 	}
 	if (DrawBatchingEnabled()) {
-		FlushDrawBatch();
-		if (order == PacketOrder::Boundary) {
-			t_draw_batch.ForgetBindings();
+		if (t_draw_batch.after_vertex) {
+			auto& v = Raw70::frame72;
+			if (order == PacketOrder::Graphics) ++v.follows_graphics;
+			else if (order == PacketOrder::PreserveBindings || order == PacketOrder::Index ||
+			         order == PacketOrder::Vertex) ++v.follows_state;
+			else ++v.follows_boundary;
+			t_draw_batch.after_vertex = false;
+		}
+		if (order == PacketOrder::Vertex && t_draw_batch.count && Raw70::Metrics())
+			t_draw_batch.after_vertex = true;
+		switch (order) {
+		case PacketOrder::Graphics: FlushDrawBatch(Raw70::b71_batch_bindings); break;
+		case PacketOrder::Index: FlushDrawBatch(Raw70::b71_batch_index); break;
+		case PacketOrder::Vertex: FlushDrawBatch(Raw70::b71_batch_vertex); break;
+		case PacketOrder::Barrier: FlushDrawBatch(Raw70::b71_batch_barrier); break;
+		case PacketOrder::Timer: FlushDrawBatch(Raw70::b71_batch_timer); break;
+		case PacketOrder::PreserveBindings: FlushDrawBatch(Raw70::b71_batch_state); break;
+		default: FlushDrawBatch(Raw70::b71_batch_boundary); break;
+		}
+		if (order == PacketOrder::Boundary || order == PacketOrder::Barrier ||
+		    order == PacketOrder::Timer || order == PacketOrder::Work) {
+			// Draws, dispatches, timestamps and barriers cannot modify vertex slots.
+			// All unknown calls, fallback drains and new command buffers invalidate.
+			t_draw_batch.ForgetBindings(Raw70::Vertex72() && order != PacketOrder::Boundary);
 		}
 	}
 	return ReserveAfterQueuedWrites(bytes);
@@ -765,9 +808,28 @@ private:
 template <typename Args>
 void RecordDrawBatch(vk::CommandBuffer buffer, StreamBuffer& stream, const Args* args, uint32_t count) {
 	constexpr bool mesh = std::is_same_v<Args, VkDrawMeshTasksIndirectCommandEXT>;
+	if (count == 1) {
+		Raw70::single.Add();
+		if (Raw70::Packets()) {
+			// The common singleton needs no copied array or replay loop. Keep its packet boundary.
+			const auto arg = args[0];
+			Packet packet(0, PacketOrder::DrawBatch);
+			packet.Commit([=] {
+				if constexpr (mesh) {
+					buffer.drawMeshTasksEXT(arg.groupCountX, arg.groupCountY, arg.groupCountZ);
+				} else {
+					buffer.drawIndexed(arg.indexCount, arg.instanceCount, arg.firstIndex,
+					                   arg.vertexOffset, arg.firstInstance);
+				}
+			});
+			return;
+		}
+	}
 	if (count > 1) {
+		Raw70::b71_batch_multi.Add();
 		const auto bytes = count * sizeof(Args);
 		const auto [mapped, offset] = stream.Map(bytes, 4, false);
+		if (!mapped) Raw70::b71_batch_mapfail.Add();
 		if (mapped != nullptr) {
 			std::memcpy(mapped, args, bytes);
 			stream.Commit();
@@ -803,12 +865,13 @@ void RecordDrawBatch(vk::CommandBuffer buffer, StreamBuffer& stream, const Args*
 	});
 }
 
-void FlushDrawBatch() {
+void FlushDrawBatch(Raw70::Counter& reason) {
 	auto& batch = t_draw_batch;
 	const auto count = std::exchange(batch.count, 0);
 	if (count == 0) {
 		return;
 	}
+	reason.Add();
 	if (batch.mesh) {
 		RecordDrawBatch(batch.buffer, *batch.stream, batch.mesh_tasks.data(), count);
 	} else {
@@ -829,12 +892,17 @@ bool QueueDraw(vk::CommandBuffer buffer, StreamBuffer& stream, uint32_t limit, c
 		}
 	}
 	auto& batch = t_draw_batch;
+	if (batch.after_vertex) {
+		if (g_write_queue.count.load(std::memory_order_acquire)) ++Raw70::frame72.follows_boundary;
+		else ++Raw70::frame72.follows_draw;
+		batch.after_vertex = false;
+	}
 	if (g_write_queue.count.load(std::memory_order_acquire) != 0) {
-		FlushDrawBatch();
+		FlushDrawBatch(Raw70::b71_batch_pending);
 		FlushQueuedWritesIfAny();
 	}
 	if (batch.count != 0 && (batch.mesh != mesh || batch.buffer != buffer || batch.stream != &stream)) {
-		FlushDrawBatch();
+		FlushDrawBatch(Raw70::b71_batch_change);
 	}
 	if constexpr (mesh) {
 		batch.mesh_tasks[batch.count] = args;
@@ -845,7 +913,7 @@ bool QueueDraw(vk::CommandBuffer buffer, StreamBuffer& stream, uint32_t limit, c
 	batch.buffer = buffer;
 	batch.stream = &stream;
 	if (++batch.count >= std::min(limit, MaxBatchedDraws)) {
-		FlushDrawBatch();
+		FlushDrawBatch(Raw70::b71_batch_limit);
 	}
 	return true;
 }
@@ -975,19 +1043,19 @@ template <typename T>
 #define KYTY_RECORD_POD_HOOKS(X)                                                                   \
 	X(vkCmdBindPipeline, false, PreserveBindings)                                         \
 	X(vkCmdEndRendering, true, PreserveBindings)                                          \
-	X(vkCmdDraw, true, Boundary)                                                          \
-	X(vkCmdDrawIndexed, true, Boundary)                                                   \
-	X(vkCmdDrawIndirect, true, Boundary)                                                  \
-	X(vkCmdDrawIndexedIndirect, true, Boundary)                                           \
-	X(vkCmdDrawIndirectCount, true, Boundary)                                             \
-	X(vkCmdDrawIndexedIndirectCount, true, Boundary)                                      \
-	X(vkCmdDrawMeshTasksEXT, true, Boundary)                                              \
-	X(vkCmdDrawMeshTasksIndirectEXT, true, Boundary)                                      \
-	X(vkCmdDispatch, true, Boundary)                                                      \
-	X(vkCmdDispatchIndirect, true, Boundary)                                              \
+	X(vkCmdDraw, true, Work)                                                              \
+	X(vkCmdDrawIndexed, true, Work)                                                       \
+	X(vkCmdDrawIndirect, true, Work)                                                      \
+	X(vkCmdDrawIndexedIndirect, true, Work)                                               \
+	X(vkCmdDrawIndirectCount, true, Work)                                                 \
+	X(vkCmdDrawIndexedIndirectCount, true, Work)                                          \
+	X(vkCmdDrawMeshTasksEXT, true, Work)                                                  \
+	X(vkCmdDrawMeshTasksIndirectEXT, true, Work)                                          \
+	X(vkCmdDispatch, true, Work)                                                          \
+	X(vkCmdDispatchIndirect, true, Work)                                                  \
 	X(vkCmdFillBuffer, false, Boundary)                                                   \
-	X(vkCmdWriteTimestamp, false, Boundary)                                               \
-	X(vkCmdWriteTimestamp2, false, Boundary)                                              \
+	X(vkCmdWriteTimestamp, false, Timer)                                                  \
+	X(vkCmdWriteTimestamp2, false, Timer)                                                 \
 	X(vkCmdResetQueryPool, false, Boundary)                                               \
 	X(vkCmdBeginQuery, false, Boundary)                                                   \
 	X(vkCmdEndQuery, false, Boundary)                                                     \
@@ -1144,13 +1212,14 @@ void VKAPI_PTR Hook_vkCmdPipelineBarrier(VkCommandBuffer buffer, VkPipelineStage
                                          uint32_t memory_count, const VkMemoryBarrier* memory,
                                          uint32_t buffer_count, const VkBufferMemoryBarrier* buffers,
                                          uint32_t image_count, const VkImageMemoryBarrier* images) {
+	Raw70::barriers.Add();
 	if (IsRouted(buffer)) {
 		const size_t bytes = ArrayBytes<VkMemoryBarrier>(memory_count) +
 		                     ArrayBytes<VkBufferMemoryBarrier>(buffer_count) +
 		                     ArrayBytes<VkImageMemoryBarrier>(image_count);
 		if (Fits(bytes) && NoNext(memory, memory_count) && NoNext(buffers, buffer_count) &&
 		    NoNext(images, image_count)) {
-			Packet      packet(bytes);
+			Packet      packet(bytes, PacketOrder::Barrier);
 			const auto* m = packet.Copy(memory, memory_count);
 			const auto* b = packet.Copy(buffers, buffer_count);
 			const auto* i = packet.Copy(images, image_count);
@@ -1167,6 +1236,7 @@ void VKAPI_PTR Hook_vkCmdPipelineBarrier(VkCommandBuffer buffer, VkPipelineStage
 }
 
 void VKAPI_PTR Hook_vkCmdPipelineBarrier2(VkCommandBuffer buffer, const VkDependencyInfo* info) {
+	Raw70::barriers.Add();
 	if (IsRouted(buffer)) {
 		const size_t bytes = ArrayBytes<VkDependencyInfo>(1) +
 		                     ArrayBytes<VkMemoryBarrier2>(info->memoryBarrierCount) +
@@ -1176,7 +1246,7 @@ void VKAPI_PTR Hook_vkCmdPipelineBarrier2(VkCommandBuffer buffer, const VkDepend
 		    NoNext(info->pMemoryBarriers, info->memoryBarrierCount) &&
 		    NoNext(info->pBufferMemoryBarriers, info->bufferMemoryBarrierCount) &&
 		    NoNext(info->pImageMemoryBarriers, info->imageMemoryBarrierCount)) {
-			Packet packet(bytes);
+			Packet packet(bytes, PacketOrder::Barrier);
 			auto*  copy             = packet.Copy(info, 1);
 			copy->pMemoryBarriers   = packet.Copy(info->pMemoryBarriers, info->memoryBarrierCount);
 			copy->pBufferMemoryBarriers =
@@ -1338,7 +1408,7 @@ void VKAPI_PTR Hook_vkCmdBindIndexBuffer(VkCommandBuffer buffer, VkBuffer indice
 		if (batching && t_draw_batch.index_binding == binding) {
 			return;
 		}
-		Packet packet(0, batching ? PacketOrder::PreserveBindings : PacketOrder::Boundary);
+		Packet packet(0, batching ? PacketOrder::Index : PacketOrder::Boundary);
 		packet.Commit([=] { g_real.vkCmdBindIndexBuffer(buffer, indices, offset, type); });
 		if (batching) {
 			t_draw_batch.index_binding = binding;
@@ -1357,28 +1427,64 @@ void VKAPI_PTR Hook_vkCmdBindVertexBuffers2(VkCommandBuffer buffer, uint32_t fir
 			const bool track = DrawBatchingEnabled() && first == 0 && count != 0 &&
 			                   sizes != nullptr && strides == nullptr;
 			auto& known = t_draw_batch.vertex_bindings;
-			if (track && known.size() == count) {
-				uint32_t i = 0;
-				for (; i < count; ++i) {
-					if (known[i] != VertexBinding {buffers[i], offsets[i], sizes[i]}) {
-						break;
+			const auto original = count;
+			if (track && (known.size() == count || Raw70::Vertex72())) {
+				const auto start = Raw70::Metrics() ? Raw70::Clock73::now() : Raw70::Clock73::time_point {};
+				const auto delta = ChangedVertices(known, count, buffers, offsets, sizes);
+				if (Raw70::Metrics()) Raw70::frame73.detect.Add(start, Raw70::Clock73::now());
+				if (delta.begin == delta.end) {
+					if (Raw70::Metrics()) {
+						++Raw70::frame72.cached;
+						if (t_draw_batch.retained_vertex || known.size() != count) ++Raw70::frame72.reused;
 					}
-				}
-				if (i == count) {
 					return;
 				}
-			}
-			Packet      packet(bytes, track ? PacketOrder::PreserveBindings : PacketOrder::Boundary);
-			const auto* b  = packet.Copy(buffers, count);
-			const auto* o  = packet.Copy(offsets, count);
-			const auto* sz = packet.Copy(sizes, count); // Null: whole buffers.
-			const auto* st = packet.Copy(strides, count); // Null: the pipeline's strides.
-			packet.Commit([=] { g_real.vkCmdBindVertexBuffers2(buffer, first, count, b, o, sz, st); });
-			if (track) {
-				known.resize(count);
-				for (uint32_t i = 0; i < count; ++i) {
-					known[i] = {buffers[i], offsets[i], sizes[i]};
+				if (Raw70::Vertex72()) {
+					first = delta.begin;
+					count = delta.end - delta.begin;
+					buffers += first;
+					offsets += first;
+					sizes += first;
 				}
+			}
+			if (Raw70::Metrics()) {
+				++Raw70::frame72.emitted;
+				Raw70::frame72.sent += count;
+				if (original != count) ++Raw70::frame72.partial;
+			}
+			const size_t used = ArrayBytes<VkBuffer>(count) + 3u * ArrayBytes<VkDeviceSize>(count);
+			const auto start = Raw70::Metrics() ? Raw70::Clock73::now() : Raw70::Clock73::time_point {};
+			const bool single_slot = track && count == 1 && Raw70::Fast73();
+			Packet packet(single_slot ? 0 : used, track ? PacketOrder::Vertex : PacketOrder::Boundary);
+			const auto ready = Raw70::Metrics() ? Raw70::Clock73::now() : Raw70::Clock73::time_point {};
+			if (single_slot) {
+				// Keep the single slot in the closure. No pointer into guest memory escapes.
+				const VertexBinding slot {buffers[0], offsets[0], sizes[0]};
+				packet.Commit([=] {
+					g_real.vkCmdBindVertexBuffers2(buffer, first, 1, &slot.buffer, &slot.offset, &slot.size, nullptr);
+				});
+				t_draw_batch.retained_vertex = false;
+				known.resize(original);
+				known[first] = slot;
+			} else {
+				const auto* b  = packet.Copy(buffers, count);
+				const auto* o  = packet.Copy(offsets, count);
+				const auto* sz = packet.Copy(sizes, count); // Null: whole buffers.
+				const auto* st = packet.Copy(strides, count); // Null: the pipeline's strides.
+				packet.Commit([=] { g_real.vkCmdBindVertexBuffers2(buffer, first, count, b, o, sz, st); });
+				if (track) {
+					t_draw_batch.retained_vertex = false;
+					known.resize(original);
+					for (uint32_t i = 0; i < count; ++i) {
+						known[first + i] = {buffers[i], offsets[i], sizes[i]};
+					}
+				}
+			}
+			if (Raw70::Metrics()) {
+				const auto done = Raw70::Clock73::now();
+				auto& v = Raw70::frame73;
+				v.reserve.Add(start, ready);
+				(original == count ? v.full : v.partial).Add(ready, done);
 			}
 			return;
 		}
@@ -1792,6 +1898,8 @@ void Route(vk::CommandBuffer buffer) {
 		// The previous buffer was not ended through vkEndCommandBuffer.
 		g_recorder->Drain(Reason::Other);
 	}
+	t_draw_batch.ForgetBindings();
+	t_draw_batch.after_vertex = false;
 	g_recorder->SetOwner();
 	g_routed.store(static_cast<VkCommandBuffer>(buffer), std::memory_order_release);
 	g_recorder->Report(false);
@@ -1876,20 +1984,80 @@ uint32_t BindBatchIndexBuffer(vk::CommandBuffer buffer, vk::Buffer indices, vk::
 	return 0;
 }
 
-void RecordGraphicsBindings(void (*call)(const void*), const void* data, size_t bytes) {
-	EXIT_IF(bytes == 0 || bytes > UINT32_MAX || !Fits(ArrayBytes<uint8_t>(static_cast<uint32_t>(bytes))));
+bool RecordDispatchPair(vk::CommandBuffer buffer, vk::Pipeline pipeline,
+                        uint32_t x, uint32_t y, uint32_t z, vk::Buffer indirect, vk::DeviceSize offset) {
+	if (!RecordedByWorker(buffer)) return false;
+	Packet packet(0);
+	packet.Commit([=] {
+		buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+		if (indirect) buffer.dispatchIndirect(indirect, offset);
+		else buffer.dispatch(x, y, z);
+	});
+	PublishBatch();
+	Raw70::b71_pairs.Add();
+	return true;
+}
+
+void RecordGraphicsBindings(void (*call)(const void*), void (*push)(const void*), void (*desc)(const void*),
+                            const void* data, size_t bytes, size_t header, size_t constants) {
+	EXIT_IF(bytes == 0 || bytes > UINT32_MAX || header == 0 || header > bytes || constants > bytes - header ||
+	        !Fits(ArrayBytes<uint8_t>(static_cast<uint32_t>(bytes))));
 	const auto* first = static_cast<const uint8_t*>(data);
 	auto& batch = t_draw_batch;
 	auto& known = batch.graphics_bindings;
-	if (batch.graphics_bindings_call == call && known.size() == bytes &&
-	    std::memcmp(known.data(), data, bytes) == 0) {
+	const auto prev = batch.graphics_constants;
+	const auto base = header + constants;
+	const bool valid = batch.graphics_bindings_call == call && known.size() >= header + prev;
+	unsigned mask = 7;
+	if (valid) {
+		const bool h = std::memcmp(known.data(), first, header) == 0;
+		const bool p = prev == constants && std::memcmp(known.data() + header, first + header, constants) == 0;
+		const bool d = known.size() - header - prev == bytes - base &&
+		               std::memcmp(known.data() + header + prev, first + base, bytes - base) == 0;
+		mask = (h ? 0u : 4u) | (p ? 0u : 2u) | (d ? 0u : 1u);
+	}
+	auto& stats = Raw70::frame73;
+	if (Raw70::Metrics()) {
+		if (valid) {
+			++stats.changes[mask];
+			if (batch.count) ++stats.pending[mask];
+		} else {
+			++stats.cold;
+			if (batch.count) ++stats.cold_pending;
+		}
+	}
+	if (!mask) return;
+	// Any change still flushes pending draws. Never elide a layout, tick, set or command buffer change.
+	// A queued descriptor write may clear the previous packet while reserving the next one.
+	if (Raw70::Fast73() && !g_write_queue.count.load(std::memory_order_acquire) && (mask == 1 || mask == 2) && prev == constants && known.size() == bytes) {
+		const bool only_push = mask == 2;
+		const size_t offset = only_push ? header : base;
+		const size_t n = only_push ? constants : bytes - base;
+		const auto size = static_cast<uint32_t>(header + n);
+		Packet packet(ArrayBytes<uint8_t>(static_cast<uint32_t>(bytes)), PacketOrder::Graphics);
+		if (known.size() != bytes) {
+			const auto* all = packet.Copy(first, static_cast<uint32_t>(bytes));
+			packet.Commit([=] { call(all); });
+			known.assign(first, first + bytes);
+			batch.graphics_bindings_call = call;
+			batch.graphics_constants = constants;
+			return;
+		}
+		auto* copy = packet.Take(size);
+		std::memcpy(copy, first, header);
+		std::memcpy(copy + header, first + offset, n);
+		const auto replay = only_push ? push : desc;
+		packet.Commit([=] { replay(copy); });
+		std::memcpy(known.data() + offset, first + offset, n);
+		if (Raw70::Metrics()) ++(only_push ? stats.push_only : stats.desc_only);
 		return;
 	}
-	Packet packet(ArrayBytes<uint8_t>(static_cast<uint32_t>(bytes)), PacketOrder::PreserveBindings);
+	Packet packet(ArrayBytes<uint8_t>(static_cast<uint32_t>(bytes)), PacketOrder::Graphics);
 	const auto* copy = packet.Copy(first, static_cast<uint32_t>(bytes));
 	packet.Commit([=] { call(copy); });
 	known.assign(first, first + bytes);
 	batch.graphics_bindings_call = call;
+	batch.graphics_constants = constants;
 }
 
 bool QueueDescriptorWrites(VkDevice device, uint32_t count, const VkWriteDescriptorSet* writes) {

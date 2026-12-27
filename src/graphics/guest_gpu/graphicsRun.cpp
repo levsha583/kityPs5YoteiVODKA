@@ -292,6 +292,7 @@ static void PerfReport(RenderContext& renderer) {
 	}
 	std::fprintf(stderr, "\n");
 	CpuProbeReport();
+	Raw70::Report();
 	BufferCache::ReportBarCopyPerf();
 	{
 		// Device-local memory of this process: driver-reported usage, the share VMA allocated (blocks)
@@ -657,7 +658,7 @@ static bool ResolveCheckOn(); // project 15 N2.2 (below, with the resolve thread
 GuestGpu::GuestGpu(RenderContext& renderer)
     : m_renderer(renderer), m_operations(OperationQueueSize), m_resolved(ResolvedQueueSize),
       m_neutral_state {&m_neutral_context, &m_neutral_user_config, &m_neutral_shaders},
-      m_balance_resolve_helpers(Common::EnvRead::AliasResolve()) {
+      m_balance_resolve_helpers(false) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	GraphicsInitJmpTables();
 	m_pending_writes = std::make_unique<GuestWrite[]>(PendingWriteCapacity);
@@ -678,6 +679,17 @@ GuestGpu::GuestGpu(RenderContext& renderer)
 		char* end = nullptr;
 		const auto n = std::strtoul(v, &end, 10);
 		if (*end == '\0' && n >= 1u && n <= kMaxResolveHelpers) m_resolve_helper_count = static_cast<uint32_t>(n);
+	}
+	// V72 uses the original block-of-four scheduler. Never expand beyond the two B helpers.
+	m_resolve_helper_count = std::min(m_resolve_helper_count, 2u);
+	if (Raw70::Metrics()) {
+		std::fprintf(stderr, "V73 config fast=%u batch=%u\n", unsigned(Raw70::Fast73()), unsigned(Raw70::Batch73()));
+		std::fprintf(stderr, "V72 config vertex=%u read=%u pair=%u\n", unsigned(Raw70::Vertex72()),
+		             unsigned(Raw70::Read72()), unsigned(Raw70::Pair72()));
+		std::fprintf(stderr, "B71 config fusion=%u reuse=0\n", unsigned(Raw70::GpuFusion()));
+		std::fprintf(stderr, "RAW70 config weave=%u workers=%u quota=%u packets=%u pd=%u\n",
+		             unsigned(Raw70::Weave()), m_resolve_helper_count, Raw70::SrtQuota(),
+		             unsigned(Raw70::Packets()), unsigned(Raw70::PooledDevice()));
 	}
 	std::fprintf(stderr, "PERF_RESOLVE_HELPERS count=%u hw_threads=%u balanced=%d\n", m_resolve_helper_count, hw_threads,
 	             m_balance_resolve_helpers ? 1 : 0);
@@ -1593,15 +1605,16 @@ void GuestGpu::ResolveThread() {
 				};
 				helper = m_deal_turn;
 				auto min_pending = backlog(helper);
+				uint32_t candidate = helper;
 				for (uint32_t i = 1; i < m_resolve_helper_count && min_pending != 0; ++i) {
-					const uint32_t candidate = (m_deal_turn + i) % m_resolve_helper_count;
+					candidate = Raw70::NextWorker(candidate, m_resolve_helper_count);
 					const auto pending = backlog(candidate);
 					if (pending < min_pending) {
 						helper = candidate;
 						min_pending = pending;
 					}
 				}
-				m_deal_turn = (helper + 1u) % m_resolve_helper_count;
+				m_deal_turn = Raw70::NextWorker(helper, m_resolve_helper_count);
 				++submitted[helper];
 			} else {
 				helper = ((m_deal_turn++) >> 2u) % m_resolve_helper_count;

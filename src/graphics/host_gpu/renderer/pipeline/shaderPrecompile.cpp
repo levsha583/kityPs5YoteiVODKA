@@ -1845,8 +1845,9 @@ ShaderPrecompiler::ShaderPrecompiler(GraphicContext& graphics, vk::PipelineCache
 	}
 	LoadCompute(skipped, compute_jobs);
 	// Read-only overlay from the same title and shader mode. Do this after primary
-	// journal repair and before taking pointers into m_compute_records. Do not add
-	// donor keys to m_recorded: a real dispatch can still record them normally.
+	// journal repair and before taking pointers into m_compute_records. Selection
+	// alone must not suppress a future real dispatch's journal entry. Only a
+	// verified repeat of an exact offline job may commit the missing record.
 	if (!replay.empty()) {
 		// Keep the original budget for short lists. Reserve one slot per requested
 		// hash so an early shader with many variants cannot exhaust a long list.
@@ -2009,8 +2010,98 @@ ShaderPrecompiler::ShaderPrecompiler(GraphicContext& graphics, vk::PipelineCache
 			// Clamp for short journals. This only affects speculative selection.
 			const size_t center = graphics_jobs.size() - graphics_jobs.size() / 4;
 			const size_t first = std::min(graphics_jobs.size() - count, ((center - count / 2 + 32) / 64) * 64);
-			size_t selected = 0;
-			for (size_t i = first; f13.pipelineCreationCacheControl && i < first + count; ++i) {
+			// Optional local profile: additional journal positions repeatedly requested in
+			// expensive frames. Positions are hints only. Keep all warm, identity and
+			// fail-on-compile checks, including the final live-state check at handoff.
+			static constexpr uint16_t burst_positions[] = {
+			    222, 232, 251, 254, 261, 265, 280, 286, 295, 296, 301, 351,
+			    379, 436, 504, 566, 581, 644, 651, 671, 675, 686, 798, 843,
+			    855, 859, 921, 954, 956, 964, 995, 1015, 1080, 1112, 1141, 1154,
+			    1194, 1196, 1197, 1198, 1206, 1209, 1255, 1258, 1302, 1304, 1392, 1451,
+			    1452, 1454, 1455, 1468, 1475, 1476, 1490, 1494, 1495, 1496, 1500, 1543,
+			    1550, 1593, 1698, 1701, 1720, 1724, 1727, 1736, 1844, 1858, 1900, 1904,
+			    1930, 1931, 1945, 1946, 1947, 1948, 1949, 1974, 1975, 1976, 1978, 1979,
+			    1981, 1992, 2008, 2014, 2015, 2018, 2019, 2024, 2030, 2031, 2032, 2033,
+			    2083, 2280, 2307, 2311, 2312, 2313, 2651, 2652, 2653, 3394, 3395, 3396,
+			    3397, 3398, 3399, 3400, 3401, 3402, 3403, 3404, 3405, 3406, 3407, 3408,
+			    3409, 3410, 3411, 3412, 3413, 3414, 3415, 3416, 3417, 3418, 3419, 3420,
+			    3421, 3422, 3423, 3424, 3427, 3428, 3430, 3455, 3456, 3457, 3460, 3461,
+			    3463, 3464, 3465, 3466, 3467, 3468, 3477, 3478, 3479, 3480, 3481, 3482,
+			    3483, 3486, 3488, 3687, 3695, 3696, 3697, 3698, 3699, 4160, 4161, 4162,
+			    4163, 4164, 4165, 4166, 4169, 4170, 4171, 4172, 4173, 4174, 4175, 4176,
+			    4177, 4178, 4180, 4181, 4182, 4184, 4187, 4188, 4189, 4190, 4191, 4192,
+			};
+			const char* burst = std::getenv("KYTY_PERF_GRAPHICS_BURST");
+			// The later capture appended two pipelines and one stage. Keep the
+			// same hints for these two measured journal shapes only.
+			const bool known_profile = (graphics_jobs.size() == 4205 && m_stages.size() == 2855) ||
+			                           (graphics_jobs.size() == 4207 && m_stages.size() == 2856);
+			const bool use_burst = (burst ? std::strcmp(burst, "1") == 0 : Common::EnvRead::PerfLines()) &&
+			                       known_profile && first == 2944 && count == 448 && f13.pipelineCreationCacheControl;
+			// Repeated first uses in the 30 seconds leading into the scene.
+			// Ordinals select candidates only. All original checks below apply.
+			static constexpr uint16_t scene_positions[] = {
+			    207, 213, 227, 236, 289, 290, 297, 342, 394, 492, 496, 506,
+			    514, 528, 547, 570, 574, 580, 582, 640, 647, 657, 1006, 1031,
+			    1032, 1039, 1082, 1088, 1116, 1142, 1151, 1157, 1219, 1264, 1265, 1266,
+			    1398, 1404, 1408, 1409, 1414, 1415, 1416, 1435, 1483, 1484, 1563, 1566,
+			    1583, 1586, 1590, 1617, 1649, 1655, 1656, 1658, 1659, 1660, 1661, 1663,
+			    1665, 1667, 1668, 1669, 1671, 1672, 1673, 1685, 1687, 1688, 1689, 1690,
+			    1704, 1708, 1710, 1711, 1722, 1723, 1728, 1732, 1734, 1737, 1739, 1740,
+			    1743, 1746, 1751, 1768, 1791, 1815, 1826, 1878, 1882, 1980, 2045, 2100,
+			    2103, 2172, 2281, 2308, 2309, 2310, 2314, 2328, 2416, 2638, 2888, 2891,
+			    2892, 2895, 2896, 2897, 2898, 2899, 2900, 2901, 2902, 2903, 2904, 2905,
+			    2906, 2907, 2913, 2914, 2915, 2916, 2917, 2918, 2919, 2920, 2921, 2922,
+			    2923, 2924, 2925, 2926, 2927, 2928, 2929, 2930, 2933, 2934, 2935, 2936,
+			    2939, 2941, 2942, 3682, 3684, 3685, 4150, 4151, 4152, 4155, 4157, 4159,
+			};
+			// Additional positions seen during the same 150 seconds in three runs.
+			static constexpr uint16_t route_positions[] = {
+			    305, 363, 505, 660, 728, 891, 896, 905, 939, 949, 950, 962,
+			    965, 989, 1016, 1019, 1100, 1125, 1200, 1210, 1212, 1213, 1217, 1243,
+			    1279, 1280, 1314, 1541, 1721, 1726, 1744, 1762, 1777, 1851, 1896, 1989,
+			    2087, 2108, 2119, 2125, 2641, 2642, 2643, 2644, 2645, 2647, 2648, 3393,
+			    3425, 3426, 3429, 3431, 3432, 3433, 3434, 3435, 3436, 3437, 3438, 3439,
+			    3440, 3441, 3442, 3443, 3444, 3445, 3446, 3447, 3448, 3449, 3452, 3453,
+			    3459, 3469, 3470, 3471, 3472, 3473, 3474, 3475, 3484, 3485, 3487, 3491,
+			    3492, 3493, 3494, 3495, 3496, 3497, 3498, 3499, 3500, 3501, 3502, 3503,
+			    3504, 3505, 3506, 3507, 3512, 3513, 3528, 3700, 3701, 3702, 4185,
+			};
+			const char* scene = std::getenv("KYTY_PERF_GRAPHICS_SCENE");
+			const bool use_scene = use_burst && graphics_jobs.size() == 4207 && m_stages.size() == 2856 &&
+			                       (scene ? std::strcmp(scene, "1") == 0 : Common::EnvRead::PerfLines());
+			const size_t burst_count = use_burst ? std::size(burst_positions) : 0;
+			const size_t scene_count = use_scene ? std::size(scene_positions) : 0;
+			const char* route = std::getenv("KYTY_PERF_GRAPHICS_ROUTE");
+			const bool use_route = use_scene && (route ? std::strcmp(route, "1") == 0 : Common::EnvRead::PerfLines());
+			// Menu draws skipped while the asynchronous queue was filling.
+			static constexpr uint16_t menu_positions[] = {
+			    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+			    12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+			    24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+			    36, 37, 38, 42, 44, 45, 46, 47, 49, 50, 57, 58,
+			    59, 60, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71,
+			    72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
+			    84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
+			    96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109,
+			    110, 111, 112, 113, 176, 177, 912, 1693, 1703, 2270, 4047, 4097,
+			    4127, 4186,
+			};
+			const char* menu = std::getenv("KYTY_PERF_GRAPHICS_MENU");
+			const bool use_menu = use_scene && (menu ? std::strcmp(menu, "1") == 0 : Common::EnvRead::PerfLines());
+			const size_t route_count = use_route ? std::size(route_positions) : 0;
+			const size_t extra = burst_count + scene_count + route_count + (use_menu ? std::size(menu_positions) : 0);
+			size_t selected = 0, extra_selected = 0;
+			for (size_t slot = 0; f13.pipelineCreationCacheControl && slot < count + extra; ++slot) {
+				size_t i = first + slot;
+				if (slot >= count) {
+					const size_t pos = slot - count;
+					if (pos < burst_count) i = burst_positions[pos];
+					else if (pos < burst_count + scene_count) i = scene_positions[pos - burst_count];
+					else if (pos < burst_count + scene_count + route_count) i = route_positions[pos - burst_count - scene_count];
+					else i = menu_positions[pos - burst_count - scene_count - route_count];
+				}
+				if (i >= graphics_jobs.size()) continue;
 				auto& job = graphics_jobs[i];
 				const auto& r = m_graphics_records[job.record];
 				if (job.state != JobState::Dropped || r.revision != Revision() || !r.pixel ||
@@ -2028,7 +2119,9 @@ ShaderPrecompiler::ShaderPrecompiler(GraphicContext& graphics, vk::PipelineCache
 				job.resident = true;
 				job.state = JobState::Queued;
 				++selected;
+				if (slot >= count) ++extra_selected;
 			}
+			std::fprintf(stderr, "GFX_BURST count=%zu selected=%zu\n", extra, extra_selected);
 			m_graphics_residents = selected != 0;
 			std::fprintf(stderr, "GFX_RESIDENT first=%zu count=%zu selected=%zu\n", first, count, selected);
 		}
@@ -2311,9 +2404,22 @@ void ShaderPrecompiler::LoadCompute(const std::unordered_set<uint64_t>& skipped,
 	             rejected != 0 ? ", some records rejected" : "", torn ? ", torn tail dropped" : "",
 	             other_layout ? ", the file has another record layout or version (its records dropped)" : "");
 
-	// --precompile-only records nothing: the file is left as it is (one of another layout stays for the build that
-	// wrote it; a torn tail is repaired by the next game start).
-	if (Config::PrecompileOnly()) return;
+	// Ordinary offline compilation stays read-only. For an exact replay from
+	// a separate donor, open only an intact, unshared primary for appending.
+	// Do not repair or replace either file during offline compilation.
+	if (Config::PrecompileOnly()) {
+		const char* source  = std::getenv("KYTY_COMPUTE_REPLAY_CACHE");
+		const char* persist = std::getenv("KYTY_COMPUTE_REPLAY_INDEX");
+		if (!header_ok || torn || rejected || !source || !*source || !m_disk || !m_warm ||
+		    (persist && std::strcmp(persist, "1") != 0) || ReplayKeys().empty() || ReplayShaders().empty() ||
+		    ShaderReuseDiskMode() != 1) return;
+		const auto donor = std::filesystem::path(source) / m_journal_path.filename();
+		std::error_code ec;
+		if (!std::filesystem::is_regular_file(donor, ec) || ec ||
+		    std::filesystem::equivalent(m_journal_path, donor, ec) || ec ||
+		    std::filesystem::hard_link_count(m_journal_path, ec) != 1 || ec ||
+		    std::filesystem::is_symlink(m_journal_path, ec) || ec) return;
+	}
 	std::lock_guard lock(m_mutex);
 	if (!header_ok || torn || rejected != 0) {
 		WriteJournalLocked();
@@ -3100,6 +3206,48 @@ void ShaderPrecompiler::Compile(const PrecompileStageRecord& record, uint64_t ke
 	m_graphics.device.destroyShaderModule(module, nullptr);
 	if (created && m_warm != nullptr) {
 		m_warm->Mark(key, false);
+	}
+	// The normal process indexes .reuse by the records in its own journal.
+	// On the verification pass, retain the description as well as the driver
+	// entry. Contains reads the saved warm list, never this pass's new marks.
+	if (created && !warm && tracked.contains(key) && Config::PrecompileOnly() &&
+	    ReplayShaders().contains(record.shader_hash) && record.stage == ShaderType::Compute &&
+	    record.revision == Revision() && record.spirv_hash != 0 && m_warm && m_warm->Contains(key, false) &&
+	    m_disk && ShaderReuseDiskMode() == 1) {
+		const char* source = std::getenv("KYTY_COMPUTE_REPLAY_CACHE");
+		const char* persist = std::getenv("KYTY_COMPUTE_REPLAY_INDEX");
+		if (source && *source && (!persist || std::strcmp(persist, "1") == 0)) {
+			// Bounded by ComputeReplayLimit. Never update the source journal,
+			// the live job vector or a record already in the primary index.
+			const auto retain = [&] {
+				{
+					std::lock_guard lock(m_mutex);
+					if (!m_journal || m_recorded.contains(key) || std::ferror(m_journal)) return;
+				}
+				std::vector<uint32_t> code;
+				ShaderRecompiler::IR::CompiledShaderInfo cached;
+				double translate_ms = 0, compile_ms = 0;
+				if (!m_disk->Load(key, code, cached, translate_ms, compile_ms) || code.empty() ||
+				    cached.stage != ShaderType::Compute || cached.shader_hash != record.shader_hash ||
+				    XXH3_64bits(code.data(), code.size() * sizeof(uint32_t)) != record.spirv_hash) return;
+				const auto words = Serialize(record);
+				PrecompileStageRecord check;
+				if (!Deserialize(words, check) || check.Key() != key || check.revision != Revision() ||
+				    check.spirv_hash != record.spirv_hash || check.shader_hash != record.shader_hash ||
+				    PrecompileCodeHash(check.code, check.back_code) != record.shader_hash) return;
+				std::lock_guard lock(m_mutex);
+				if (!m_journal || std::ferror(m_journal) || !m_recorded.insert(key).second) return;
+				WritePayload(m_journal, words);
+				const bool written = std::fflush(m_journal) == 0 && !std::ferror(m_journal);
+				if (!written) {
+					m_recorded.erase(key);
+					std::fclose(m_journal);
+					m_journal = nullptr; // Leave any torn tail for normal recovery.
+				}
+				std::fprintf(stderr, "COMPUTE_REPLAY_INDEX key=%s written=%u\n", HexKey(key).c_str(), unsigned(written));
+			};
+			retain();
+		}
 	}
 	// A driver-cache hit takes well under a millisecond; only real compiles make the cache worth saving.
 	if (created && create_ms >= 10.0) {

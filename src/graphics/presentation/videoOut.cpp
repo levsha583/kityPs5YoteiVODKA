@@ -29,6 +29,7 @@
 #include "loader/systemContent.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <cstdio>
 #include <algorithm>
 #include <array>
@@ -188,7 +189,24 @@ struct BufferAttributeGroup {
 	[[nodiscard]] Graphics::ImageInfo ImageInfo(const VideoOutBuffer& buffer) const;
 };
 
+// Bounded wait inspired by rwwo8/yotei-port, patch 0011 (GPL-2.0).
+// All samples and queue depth changes are protected by the port mutex.
+static bool WaitOnRepeatedFlipPoll() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_FLIP_PENDING_WAIT");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
+struct FlipPollStats {
+	uint64_t calls = 0, busy = 0, waits = 0, timeouts = 0;
+	uint32_t burst = 0, peak = 0;
+};
+
 struct VideoOutConfig {
+	Common::CondVar                     flip_ready;
+	FlipPollStats                       poll;
 	Common::Mutex                       mutex;
 	Common::CondVar                     vblank_cond;
 	std::shared_ptr<VideoOutEventState> events      = std::make_shared<VideoOutEventState>();
@@ -695,6 +713,7 @@ int VideoOutDriver::Impl::Open(int bus_type, int index) {
 		EXIT("video-out port generation wrapped\n");
 	}
 	config.output_mode               = VIDEO_OUT_OUTPUT_MODE_DEFAULT;
+	config.poll                      = {};
 	config.flip_status               = VideoOutFlipStatus();
 	config.flip_status.flipArg       = -1;
 	config.flip_status.currentBuffer = -1;
@@ -967,7 +986,10 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 					++it;
 					continue;
 				}
+				// ReserveFlipRequest already holds the port mutex here.
 				cfg.flip_status.flipPendingNum--;
+				if (cfg.poll.burst > 8) cfg.flip_ready.SignalAll();
+				cfg.poll.burst = 0;
 				cfg.flip_status.gcQueueNum -= it->source == FlipRequestSource::GpuEop;
 				if (it->state == RequestState::Ready) {
 					m_presenter.Discard(*it->frame);
@@ -1067,6 +1089,8 @@ void FlipQueue::Cancel(VideoOutConfig& cfg) {
 	}
 	Common::LockGuard lock(cfg.mutex);
 	cfg.flip_status.flipPendingNum = 0;
+	cfg.poll.burst = 0;
+	cfg.flip_ready.SignalAll();
 	cfg.flip_status.gcQueueNum     = 0;
 }
 
@@ -1381,6 +1405,16 @@ bool FlipQueue::Flip(uint32_t micros) {
 		r.cfg->flip_status.flipArg                  = r.flip_arg;
 		r.cfg->flip_status.currentBuffer            = r.index;
 		r.cfg->flip_status.flipPendingNum--;
+		auto& poll = r.cfg->poll;
+		if (poll.burst > 8) r.cfg->flip_ready.SignalAll();
+		poll.burst = 0;
+		const auto flips = r.cfg->flip_status.count;
+		if ((flips == 1 || flips % 64 == 0) && Common::EnvRead::PerfLines()) {
+			std::fprintf(stderr, "FLIP_POLL bus=%d flips=%" PRIu64 " calls=%" PRIu64 " busy=%" PRIu64
+			                     " waits=%" PRIu64 " timeouts=%" PRIu64 " peak=%u enabled=%d\n",
+			             r.cfg->bus, flips, poll.calls, poll.busy, poll.waits, poll.timeouts, poll.peak,
+			             static_cast<int>(WaitOnRepeatedFlipPoll()));
+		}
 		r.cfg->flip_status.gcQueueNum -= r.source == FlipRequestSource::GpuEop;
 		TriggerVideoOutEvents(*r.cfg, VideoOutEventKind::Flip, reinterpret_cast<void*>(r.flip_arg));
 		it = m_requests.erase(it);
@@ -1843,14 +1877,32 @@ KYTY_SYSV_ABI int VideoOutIsFlipPending(int handle) {
 		return VIDEO_OUT_ERROR_INVALID_HANDLE;
 	}
 
-	VideoOutFlipStatus status {};
-	DriverState().GetFlipQueue().GetFlipStatus(*ctx, status);
-
-	if (Config::GraphicsDebugDumpEnabled()) {
-		LOGF("\t flipPendingNum = %d\n", status.flipPendingNum);
+	int pending;
+	{
+		Common::LockGuard lock(ctx->mutex);
+		pending = ctx->flip_status.flipPendingNum;
+		auto& poll = ctx->poll;
+		++poll.calls;
+		if (pending > 1) {
+			++poll.busy;
+			++poll.burst;
+			poll.peak = std::max(poll.peak, poll.burst);
+			// Ignore occasional queries. Allow a bounded sleep only on repeated polling.
+			if (poll.burst > 8 && !ctx->closing && WaitOnRepeatedFlipPoll()) {
+				++poll.waits;
+				const auto generation = ctx->generation;
+				if (!ctx->flip_ready.WaitFor(&ctx->mutex, 1000) && generation == ctx->generation) {
+					++poll.timeouts;
+				}
+			}
+		} else {
+			poll.burst = 0;
+		}
 	}
-
-	return status.flipPendingNum;
+	if (Config::GraphicsDebugDumpEnabled()) {
+		LOGF("\t flipPendingNum = %d\n", pending);
+	}
+	return pending;
 }
 
 KYTY_SYSV_ABI int VideoOutGetVblankStatus(int handle, VideoOutVblankStatus* status) {

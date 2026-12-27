@@ -2209,11 +2209,46 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 }
 
 static void CommitVertexBuffers(vk::CommandBuffer            vk_buffer,
-                                const PreparedVertexBuffers& prepared) {
+                                const PreparedVertexBuffers& prepared, vk::Pipeline pipeline,
+                                vk::PipelineLayout layout) {
 	for (uint32_t i = 0; i < prepared.count; i++) {
 		EXIT_IF(prepared.buffers[i] == nullptr);
 	}
 	if (prepared.count != 0) {
+		if (Raw70::Metrics()) {
+			auto& v = Raw70::frame72;
+			++v.requests;
+			v.slots += prepared.count;
+			// Compare only the initialized prefix. The pipeline identity also pins the
+			// vertex-input layout (a pipeline layout alone does not specify strides).
+			struct Previous {
+				vk::Pipeline pipeline;
+				vk::PipelineLayout layout;
+				PreparedVertexBuffers slots;
+			};
+			static thread_local Previous last {};
+			auto& prev = last.slots;
+			if (prev.count != prepared.count) {
+				++v.prev_count;
+			} else if (!std::equal(prepared.buffers.begin(), prepared.buffers.begin() + prepared.count,
+			                       prev.buffers.begin())) {
+				++v.prev_handle;
+			} else if (last.pipeline == pipeline && last.layout == layout) {
+				++v.same;
+				const bool match = std::equal(prepared.offsets.begin(), prepared.offsets.begin() + prepared.count,
+				                              prev.offsets.begin()) &&
+				                   std::equal(prepared.sizes.begin(), prepared.sizes.begin() + prepared.count,
+				                              prev.sizes.begin());
+				if (match) ++v.exact;
+				else ++v.prev_range;
+			}
+			last.pipeline = pipeline;
+			last.layout = layout;
+			prev.count = prepared.count;
+			std::copy_n(prepared.buffers.begin(), prepared.count, prev.buffers.begin());
+			std::copy_n(prepared.offsets.begin(), prepared.count, prev.offsets.begin());
+			std::copy_n(prepared.sizes.begin(), prepared.count, prev.sizes.begin());
+		}
 		// Guest descriptor bounds must survive allocation merging in the cache.
 		vk_buffer.bindVertexBuffers2(0, prepared.count, prepared.buffers.data(),
 		                             prepared.offsets.data(), prepared.sizes.data(), nullptr);
@@ -3342,6 +3377,7 @@ void RenderExecutor::CommitPreparedDraw(DrawPlan& plan) {
 	// Resource preparation (ExecutePreparedDraw) may synchronously finish and restart the scheduler. From this
 	// point onward, every operation targets the current command buffer and cannot touch guest memory.
 	auto vk_buffer = buffer.Handle();
+	if (Raw70::Metrics()) Raw70::frame72.Touch(DebugPresentCount().load(std::memory_order_relaxed) + 1u);
 	const bool batch_draw = CommandRecorder::DrawBatchingEnabled() &&
 	                        CommandRecorder::RecordedByWorker(vk_buffer);
 	uint32_t index_base = 0;
@@ -3354,7 +3390,7 @@ void RenderExecutor::CommitPreparedDraw(DrawPlan& plan) {
 	SetDrawDebugPhase(buffer, submit_id, draw, draw.IsIndexed() ? 0x100u : 0x200u);
 	if (!mesh_active) {
 		const DispatchSubTimer vtx_census(DispatchSub::CVtx); // KYTY_TRACE_DRAW_CENSUS
-		CommitVertexBuffers(vk_buffer, vertex_bindings);
+		CommitVertexBuffers(vk_buffer, vertex_bindings, pipeline.pipeline, pipeline.pipeline_layout);
 	}
 	if (state.ps_active && !draw.IsIndexed()) {
 		SetDrawDebugPhase(buffer, submit_id, draw, 0x300u);
@@ -3628,6 +3664,7 @@ void RenderExecutor::CommitPreparedDraw(DrawPlan& plan) {
 	const uint32_t batch_limit = stream != nullptr
 	                                 ? m_context.GetGraphics().physical_device_properties.limits.maxDrawIndirectCount
 	                                 : 0;
+	if (Raw70::Metrics() && stream != nullptr && gpu_time != ~0u) Raw70::b71_draw_timed.Add();
 	if (skip_draw) {
 	} else if (mesh_active) {
 		const VkDrawMeshTasksIndirectCommandEXT args {mesh_groups, draw.instance_count, 1};
@@ -3640,6 +3677,17 @@ void RenderExecutor::CommitPreparedDraw(DrawPlan& plan) {
 		EmitDrawPrimitives(plan.regs, draw_cmd, draw, emit, index_base, stream, batch_limit);
 	}
 	if (!skip_draw) { // upstream 6aa3846fb: the performance overlay's draw counters
+		if (Raw70::Metrics()) {
+			++Raw70::frame72.draws;
+			auto& w = Raw70::work72;
+			if (w.buffer == reinterpret_cast<uintptr_t>(static_cast<VkCommandBuffer>(draw_cmd))) {
+				++w.draws;
+				w.Mix(vertex_stages.empty() ? 0ull : vertex_stages[0].stage.program->shader_hash);
+				w.Mix(state.ps_active ? state.ps_input_info.stage.program->shader_hash : 0ull);
+				w.Mix(draw.index_count);
+				w.Mix(draw.instance_count);
+			}
+		}
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
 	}

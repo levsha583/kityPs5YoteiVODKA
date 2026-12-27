@@ -7,6 +7,7 @@
 #undef MemoryBarrier
 #endif
 #include "graphics/host_gpu/renderer/perfCounters.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/cleanDraws.h"
 #include "graphics/host_gpu/renderer/debugSample.h"
 #include "graphics/host_gpu/renderer/refCapture.h"
@@ -319,11 +320,16 @@ static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& inp
 	if (indirect_args != 0) {
 		// Arguments a previous dispatch just wrote are not read back (each read drains the GPU); the LDS storage is bound at
 		// its full size instead.
-		if (cache.IsRegionGpuModified(indirect_args, sizeof(vk::DispatchIndirectCommand))) {
+		const bool modified = cache.IsRegionGpuModified(indirect_args, sizeof(vk::DispatchIndirectCommand));
+		const bool dirty_bytes = !modified && Raw70::GpuFusion() &&
+		                         cache.HasGpuDirtyBytes(indirect_args, sizeof(vk::DispatchIndirectCommand));
+		if (modified || dirty_bytes) {
+			if (dirty_bytes) Raw70::b71_gpu_gpu_args.Add();
 			bindings.shared_memory = {storage.Handle(), 0, limit & ~uint64_t {3}};
 			return;
 		}
 		PerfReasonScope reason(PerfReason::IndirectArgs);
+		Raw70::b71_gpu_cpu_args.Add();
 		cache.ReadMemory(indirect_args, sizeof(vk::DispatchIndirectCommand));
 		Libs::LibKernel::Memory::ReadGuestPlain(input.workgroup_counts, indirect_args, sizeof(input.workgroup_counts));
 	}
@@ -362,6 +368,31 @@ static bool BarrierEveryCmdEnabled() {
 	});
 	return on;
 }
+static void NoteDispatch72(vk::CommandBuffer buffer, uint64_t hash, bool paired, bool indirect, bool ordered,
+                           uint32_t x, uint32_t y, uint32_t z) {
+	if (!Raw70::Metrics()) return;
+	Raw70::frame72.Touch(DebugPresentCount().load(std::memory_order_relaxed) + 1u);
+	++Raw70::frame72.dispatch;
+	auto& w = Raw70::work72;
+	if (w.buffer != reinterpret_cast<uintptr_t>(static_cast<VkCommandBuffer>(buffer))) return;
+	++w.dispatch;
+	w.indirect += indirect;
+	w.ordered += ordered;
+	w.paired += paired;
+	w.Mix(hash);
+	w.Mix(indirect);
+	w.Mix(x);
+	w.Mix(y);
+	w.Mix(z);
+}
+
+static bool CanPairDispatch(uint64_t shader_hash) {
+	if (!Raw70::Pair72() || GpuCheckpoints::Enabled() || BarrierEveryCmdEnabled() ||
+	    GpuTimer::LabelsEnabled() || (shader_hash >> 48u) == 0xFEEDu) return false;
+	// Mode 2 times command buffers. Per-command queries need the original boundary.
+	return GpuTimer::Mode() == 0 || GpuTimer::Mode() == 2;
+}
+
 static void FullMemoryBarrier(vk::CommandBuffer vk_buffer) {
 	vk::MemoryBarrier2 barrier {};
 	barrier.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
@@ -1029,12 +1060,6 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		                        command.dispatch(x, y, z);
 	                        });
 	sub_timer.emplace(DispatchSub::Record);
-	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
-	Common::StallWatchdog::NoteComputeShader(program.shader_hash);
-	GpuCheckpoints::Mark(vk_buffer, program.shader_hash);
-	if (BarrierEveryCmdEnabled()) FullMemoryBarrier(vk_buffer);
-	if (GpuTimer::LabelsEnabled()) GpuTimer::LabelBegin(vk_buffer, 'c', program.shader_hash, 0);
-	const uint32_t gpu_time = GpuTimer::BeginCommand(vk_buffer);
 	// Upstream d4465faa7: an ordered-append (GDS ds_ordered_count) dispatch of one guest wave per group runs its groups in
 	// launch order, one dispatchBase per group with a barrier in between, instead of in any order (the guest workgroup IDs
 	// are kept).
@@ -1042,8 +1067,19 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
 	                                   std::max(input_info.threads_num[1], 1u) *
 	                                   std::max(input_info.threads_num[2], 1u);
-	if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
-	    group_threads <= input_info.wave_size && !input_info.lds_storage) {
+	const bool ordered = (mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
+	                     group_threads <= input_info.wave_size && !input_info.lds_storage;
+	const bool paired = !ordered && CanPairDispatch(program.shader_hash) &&
+	                    CommandRecorder::RecordDispatchPair(vk_buffer, pipeline.pipeline,
+	                                                        thread_group_x, thread_group_y, thread_group_z);
+	NoteDispatch72(vk_buffer, program.shader_hash, paired, false, ordered, thread_group_x, thread_group_y, thread_group_z);
+	if (!paired) vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	Common::StallWatchdog::NoteComputeShader(program.shader_hash);
+	GpuCheckpoints::Mark(vk_buffer, program.shader_hash);
+	if (BarrierEveryCmdEnabled()) FullMemoryBarrier(vk_buffer);
+	if (GpuTimer::LabelsEnabled()) GpuTimer::LabelBegin(vk_buffer, 'c', program.shader_hash, 0);
+	const uint32_t gpu_time = GpuTimer::BeginCommand(vk_buffer);
+	if (ordered) {
 		for (uint32_t z = 0; z < thread_group_z; ++z) {
 			for (uint32_t y = 0; y < thread_group_y; ++y) {
 				for (uint32_t x = 0; x < thread_group_x; ++x) {
@@ -1054,7 +1090,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 				}
 			}
 		}
-	} else {
+	} else if (!paired) {
 		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
@@ -1326,7 +1362,9 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	const bool after_dispatch = ComputeAccessPending() && ComputeHazardCovered() &&
 	                            bindings.shared_memory.buffer == nullptr;
 
-	if (has_storage_writes && !after_dispatch) {
+	const bool hazard = has_storage_writes && !after_dispatch;
+	const bool merge = hazard && Raw70::GpuFusion() && !GpuTimer::LabelsEnabled();
+	if (hazard && !merge) {
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 		NoteComputeHazardBarrier();
 	}
@@ -1336,11 +1374,22 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	                        (use_thread_dimensions ? vk::AccessFlagBits::eUniformRead : vk::AccessFlags {});
 	const auto dst_stage  = vk::PipelineStageFlagBits::eDrawIndirect |
 	                        (use_thread_dimensions ? vk::PipelineStageFlagBits::eComputeShader : vk::PipelineStageFlags {});
-	vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics |
-	                              vk::PipelineStageFlagBits::eComputeShader |
-	                              vk::PipelineStageFlagBits::eTransfer,
-	                          dst_stage, {},
-	                          1, &barrier, 0, nullptr, 0, nullptr);
+	if (merge) {
+		// No intervening command. Use the union of execution scopes and keep
+		// both memory dependencies, including the optional uniform read.
+		const vk::MemoryBarrier deps[] = {MakeShaderWriteHazardDependency(), barrier};
+		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                          dst_stage | vk::PipelineStageFlagBits::eComputeShader, {},
+		                          2, deps, 0, nullptr, 0, nullptr);
+		NoteComputeHazardBarrier();
+		Raw70::b71_gpu_merged.Add();
+	} else {
+		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics |
+		                              vk::PipelineStageFlagBits::eComputeShader |
+		                              vk::PipelineStageFlagBits::eTransfer,
+		                          dst_stage, {},
+		                          1, &barrier, 0, nullptr, 0, nullptr);
+	}
 	census_timer.Mark(6);
 	// KYTY_TRACE_REF_CAPTURE: the group counts are GPU-side: a GPU copy of the arguments goes to the capture
 	// (dispatch_args.bin).
@@ -1356,12 +1405,16 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	                        [command = vk_buffer, args = dispatch_args_handle, offset = dispatch_args_offset] {
 		                        command.dispatchIndirect(args, offset);
 	                        });
-	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	const bool paired = CanPairDispatch(input_info.stage.program->shader_hash) &&
+	                    CommandRecorder::RecordDispatchPair(vk_buffer, pipeline.pipeline, 0, 0, 0,
+	                                                        dispatch_args_handle, dispatch_args_offset);
+	NoteDispatch72(vk_buffer, program.shader_hash, paired, true, false, 0, 0, 0);
+	if (!paired) vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	GpuCheckpoints::Mark(vk_buffer, input_info.stage.program->shader_hash);
 	if (BarrierEveryCmdEnabled()) FullMemoryBarrier(vk_buffer);
 	if (GpuTimer::LabelsEnabled()) GpuTimer::LabelBegin(vk_buffer, 'c', program.shader_hash, 1);
 	const uint32_t gpu_time = GpuTimer::BeginCommand(vk_buffer);
-	vk_buffer.dispatchIndirect(dispatch_args_handle, dispatch_args_offset);
+	if (!paired) vk_buffer.dispatchIndirect(dispatch_args_handle, dispatch_args_offset);
 	if (reuse_pipeline) pipeline.gfx_indirect_frames[frame % 2u] = frame;
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	if (GpuTimer::LabelsEnabled()) GpuTimer::LabelEnd(vk_buffer);
