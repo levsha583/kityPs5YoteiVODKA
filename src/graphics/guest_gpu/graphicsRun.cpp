@@ -493,6 +493,11 @@ static uint64_t StageNowNs() {
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+static bool Wait77() noexcept {
+	static const bool on = Raw70::Is("KYTY_V77_WAIT", "1");
+	return on;
+}
+
 // Every ~5 s under KYTY_TRACE_PERF. copied_kb: register bytes the snapshots copied. The second line: where the threads
 // waited, as count/ms: the command processor for the execution thread by reason, the journal, the ring and a snapshot slot;
 // the execution thread for work.
@@ -758,7 +763,7 @@ bool GuestGpu::TryPostCommand(Common::UniqueFunction<void>&& command) {
 	m_pending_commands.fetch_add(1, std::memory_order_acq_rel);
 	m_work_epoch.fetch_add(1, std::memory_order_release);
 	m_work_available.Signal();
-	RingExecution();
+	RingExecution(2);
 	return true;
 }
 
@@ -887,7 +892,7 @@ bool GuestGpu::WaitForSnapshot(uint64_t sequence) {
 	}
 	if (g_gpu_stage_stats) g_stage_stats.snapshot_waits.fetch_add(1, std::memory_order_relaxed);
 	const auto start = g_gpu_stage_stats ? StageNowNs() : 0;
-	const bool lead  = ChunkLead::On(); // KYTY_TRACE_CHUNK_LEAD: the command processor's state
+	const bool lead  = (ChunkLead::On() || Wait77()); // KYTY_TRACE_CHUNK_LEAD: the command processor's state
 	if (lead) ChunkLead::g_cp_state.store(ChunkLead::CpSnapshot, std::memory_order_relaxed);
 	m_executed.WaitFor(sequence);
 	if (lead) ChunkLead::g_cp_state.store(ChunkLead::CpWorking, std::memory_order_relaxed);
@@ -900,7 +905,7 @@ void GuestGpu::EmitOperation(GpuOperation&& operation) {
 	if (g_gpu_stage_stats) {
 		if (!m_operations.TryPush(operation)) {
 			const auto start = StageNowNs();
-			const bool lead  = ChunkLead::On(); // KYTY_TRACE_CHUNK_LEAD
+			const bool lead  = (ChunkLead::On() || Wait77()); // KYTY_TRACE_CHUNK_LEAD
 			if (lead) ChunkLead::g_cp_state.store(ChunkLead::CpRingFull, std::memory_order_relaxed);
 			m_operations.Push(std::move(operation));
 			if (lead) ChunkLead::g_cp_state.store(ChunkLead::CpWorking, std::memory_order_relaxed);
@@ -912,9 +917,15 @@ void GuestGpu::EmitOperation(GpuOperation&& operation) {
 	}
 }
 
-void GuestGpu::RingExecution() noexcept {
+void GuestGpu::RingExecution(uint32_t source) noexcept {
 	// After the store that makes the work visible, a seq_cst fence or RMW: see WaitForOperations.
 	if (m_execution_sleeping.load(std::memory_order_seq_cst)) {
+		if (Wait77()) {
+			// Timestamp just before signalling. Never used to decide whether to wake.
+			uint64_t empty = 0;
+			m_first_signal77.compare_exchange_strong(empty, (StageNowNs() & ~uint64_t{3}) | source,
+			                                       std::memory_order_relaxed);
+		}
 		m_execution_bell.fetch_add(1, std::memory_order_seq_cst);
 		m_execution_bell.notify_one();
 	}
@@ -931,7 +942,7 @@ void GuestGpu::WaitForExecution(GpuDrain reason) {
 		return;
 	}
 	const auto start = StageNowNs();
-	const bool lead  = ChunkLead::On() && reason != GpuDrain::Idle; // KYTY_TRACE_CHUNK_LEAD (idle: the no-work state)
+	const bool lead  = (ChunkLead::On() || Wait77()) && reason != GpuDrain::Idle; // KYTY_TRACE_CHUNK_LEAD (idle: the no-work state)
 	if (lead) ChunkLead::g_cp_state.store(ChunkLead::CpDrain, std::memory_order_relaxed);
 	m_executed.WaitFor(m_emitted);
 	if (lead) ChunkLead::g_cp_state.store(ChunkLead::CpWorking, std::memory_order_relaxed);
@@ -967,13 +978,35 @@ void GuestGpu::RunCommands() {
 }
 
 bool GuestGpu::WaitForOperations() {
+	const bool trace = Wait77();
+	const auto start = trace ? StageNowNs() : 0;
+	const auto raw = trace ? m_operations.SizeApprox() : 0;
+	const auto cp = trace ? ChunkLead::g_cp_state.load(std::memory_order_relaxed) : 0;
+	uint64_t commands = 0, parked = 0, pre = 0, post = 0;
+	uint32_t sleeps = 0, ops = 0, callbacks = 0;
 	m_executed.Notify();
 	Common::SpinWait spin;
 	for (;;) {
 		if (!m_resolved.Empty()) {
+			if (trace) {
+				const auto end = StageNowNs();
+				if (end - start >= 500000) {
+					// The consumer is the only thread that can remove this entry.
+					const auto* next = m_resolved.PeekAt(0);
+					const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+					std::fprintf(stderr, "V77 wait presented=%u start=%llu end=%llu commands=%llu parked=%llu pre=%llu post=%llu "
+					                     "sleeps=%u ops=%u callbacks=%u raw=%llu cp=%u cp_end=%u submit=%llu seq=%llu kind=%u\n",
+					             static_cast<unsigned>(DebugPresentCount().load()), u(start), u(end), u(commands), u(parked),
+					             u(pre), u(post), sleeps, ops, callbacks, u(raw), static_cast<unsigned>(cp),
+					             static_cast<unsigned>(ChunkLead::g_cp_state.load(std::memory_order_relaxed)),
+					             next ? u(next->submit_id) : 0ULL, next ? u(next->sequence) : 0ULL,
+					             next ? static_cast<unsigned>(next->kind) : 0u);
+				}
+			}
 			return true;
 		}
 		if (m_pending_commands.load(std::memory_order_acquire) != 0) {
+			const auto call = trace ? StageNowNs() : 0;
 			const Common::SlowFrame::Scope slow_commands(Common::SlowFrame::Commands); // KYTY_TRACE_SLOW_FRAMES
 			if (ChunkLead::PeekCensusOn()) { // (way B measurement: the commands served while idle)
 				const uint64_t t0 = ChunkLead::Tsc();
@@ -981,6 +1014,15 @@ bool GuestGpu::WaitForOperations() {
 				ChunkLead::t_idle_commands += ChunkLead::Tsc() - t0;
 			} else {
 				RunCommands();
+			}
+			if (trace) {
+				const auto done = StageNowNs();
+				commands += done - call;
+				if (done - call >= 100000) {
+					std::fprintf(stderr, "V77 command parent=%llu begin=%llu end=%llu\n",
+					             static_cast<unsigned long long>(start), static_cast<unsigned long long>(call),
+					             static_cast<unsigned long long>(done));
+				}
 			}
 			continue;
 		}
@@ -992,11 +1034,26 @@ bool GuestGpu::WaitForOperations() {
 		}
 		// The producers store their work, then read the flag; this thread stores the flag, then reads their work.
 		if (g_gpu_stage_stats) g_stage_stats.execution_sleeps.fetch_add(1, std::memory_order_relaxed);
+		if (trace) m_first_signal77.store(0, std::memory_order_relaxed);
 		m_execution_sleeping.store(true, std::memory_order_seq_cst);
 		const auto bell = m_execution_bell.load(std::memory_order_seq_cst);
 		if (m_resolved.Empty() && m_pending_commands.load(std::memory_order_seq_cst) == 0 &&
 		    !m_execution_stop.load(std::memory_order_seq_cst)) {
+			const auto begin = trace ? StageNowNs() : 0;
 			m_execution_bell.wait(bell, std::memory_order_seq_cst);
+			if (trace) {
+				const auto end = StageNowNs();
+				parked += end - begin;
+				++sleeps;
+				const auto signal = m_first_signal77.load(std::memory_order_relaxed);
+				const auto stamp = signal & ~uint64_t{3};
+				if (stamp >= begin && stamp <= end) {
+					pre += stamp - begin;
+					post += end - stamp;
+					ops += (signal & 3) == 1;
+					callbacks += (signal & 3) == 2;
+				}
+			}
 		}
 		m_execution_sleeping.store(false, std::memory_order_relaxed);
 		spin = Common::SpinWait {};
@@ -1011,6 +1068,9 @@ void GuestGpu::ExecutionThread() {
 	// Waking the command processor costs a fence: publish every operation, but only look for a waiter now and then and
 	// before waiting.
 	constexpr uint32_t NotifyInterval = 16;
+	const bool wait77 = Wait77();
+	uint32_t early77 = 0;
+	if (wait77) std::fprintf(stderr, "V77 config wait=1 view=0\n");
 	uint32_t           unnotified     = 0;
 	// The renderer's busy time, in batches.
 	constexpr uint32_t                     BusyBatch = 256;
@@ -1422,6 +1482,15 @@ void GuestGpu::ExecutionThread() {
 		// Destroy the callback before the command processor may reuse what it references.
 		operation.reset();
 		m_executed.Publish(sequence);
+		// A producer already asleep on the published sequence can now feed the
+		// resolver, even if RunCommands below blocks on an unrelated readback.
+		if (wait77 && m_executed.ReachedSleeper77(sequence)) {
+			m_executed.Notify();
+			if (++early77 == 1 || (early77 & 63u) == 0) {
+				std::fprintf(stderr, "V77 early presented=%u total=%u\n",
+				             static_cast<unsigned>(DebugPresentCount().load()), early77);
+			}
+		}
 		if (m_pending_commands.load(std::memory_order_acquire) != 0) {
 			const Common::SlowFrame::Scope slow_commands(Common::SlowFrame::Commands); // KYTY_TRACE_SLOW_FRAMES
 			if (ChunkLead::PeekCensusOn()) { // (way B measurement: the commands served between operations)
@@ -1445,6 +1514,7 @@ void GuestGpu::ExecutionThread() {
 	live_busy.reset();
 	perf_process.reset();
 	m_executed.Notify();
+	if (wait77) std::fprintf(stderr, "V77 early_final total=%u\n", early77);
 	g_gpu_state  = nullptr;
 	g_gpu_thread = false;
 }
@@ -1635,7 +1705,7 @@ void GuestGpu::ResolveThread() {
 		} else {
 			m_resolved.Push(std::move(*operation));
 		}
-		RingExecution();
+		RingExecution(1);
 		if (g_gpu_stage_stats && (++report_ops & 1023u) == 0u) {
 			// PERF resolve_helper every ~5 s (N2.2): the helper's tasks, the execution thread's claims and waits.
 			const auto now = std::chrono::steady_clock::now();
@@ -1890,7 +1960,7 @@ void GuestGpu::StopExecution() {
 		if (helper.joinable()) helper.join();
 	}
 	m_execution_stop.store(true, std::memory_order_seq_cst);
-	RingExecution();
+	RingExecution(3);
 	if (m_executor.joinable()) {
 		m_executor.join();
 	}
@@ -2890,7 +2960,7 @@ void GuestGpu::ThreadRun(void* data) {
 		}
 		if (no_work) {
 			gpu->m_gfx_cp->BufferFlushIfCoalesced(CommandScheduler::FlushSite::SliceIdle);
-			if (ChunkLead::On()) ChunkLead::g_cp_state.store(ChunkLead::CpNoWork, std::memory_order_relaxed); // KYTY_TRACE_CHUNK_LEAD
+			if (ChunkLead::On() || Wait77()) ChunkLead::g_cp_state.store(ChunkLead::CpNoWork, std::memory_order_relaxed); // KYTY_TRACE_CHUNK_LEAD
 			gpu->WaitForExecution(GpuDrain::Idle);
 			uint64_t epoch = 0;
 			bool queued = false;
@@ -2963,7 +3033,7 @@ void GuestGpu::ThreadRun(void* data) {
 				}
 				if (selected_queue < 0) {
 					gpu->m_processing = false;
-					if (ChunkLead::On()) ChunkLead::g_cp_state.store(ChunkLead::CpBlocked, std::memory_order_relaxed); // KYTY_TRACE_CHUNK_LEAD
+					if (ChunkLead::On() || Wait77()) ChunkLead::g_cp_state.store(ChunkLead::CpBlocked, std::memory_order_relaxed); // KYTY_TRACE_CHUNK_LEAD
 					const auto blocked_start = std::chrono::steady_clock::now();
 					// A wake that came before this wait must not be lost (GuestGpu::Wake; only KYTY_UPSTREAM_FLIP_SUSPEND
 					// wakes the thread this way, so by default the flag is never set).
@@ -2988,7 +3058,7 @@ void GuestGpu::ThreadRun(void* data) {
 				submission  = std::move(queue.front());
 				queue.pop_front();
 				if (queue.empty()) gpu->m_nonempty_queues &= ~(uint64_t {1} << static_cast<uint32_t>(selected_queue));
-				if (ChunkLead::On()) ChunkLead::g_cp_state.store(ChunkLead::CpWorking, std::memory_order_relaxed); // KYTY_TRACE_CHUNK_LEAD
+				if (ChunkLead::On() || Wait77()) ChunkLead::g_cp_state.store(ChunkLead::CpWorking, std::memory_order_relaxed); // KYTY_TRACE_CHUNK_LEAD
 				gpu->m_submission_count--;
 				gpu->m_next_queue = (static_cast<uint32_t>(selected_queue) + 1) % QueueCount;
 				gpu->m_processing = true;

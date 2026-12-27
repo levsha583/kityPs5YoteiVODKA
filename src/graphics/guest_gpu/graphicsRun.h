@@ -146,7 +146,7 @@ private:
 	void              RunCommands();
 	// Execution thread with no operation: waits for work; false when the GPU stops.
 	bool              WaitForOperations();
-	void              RingExecution() noexcept;
+	void              RingExecution(uint32_t source) noexcept;
 	void              StopExecution();
 	// Command processor thread: runs a command on the execution thread, after the operations emitted so far, and waits.
 	void              ExecuteSync(Common::UniqueFunction<void>&& command);
@@ -204,6 +204,7 @@ private:
 	Common::SpscQueue<GpuOperation> m_resolved;
 	alignas(64) std::atomic_bool    m_execution_sleeping {false};
 	std::atomic_uint32_t            m_execution_bell {0};
+	std::atomic_uint64_t            m_first_signal77 {0};
 	alignas(64) std::atomic_bool    m_execution_stop {false};
 	bool             m_commands_running = false; // m_queue_mutex
 	// Game and host threads bump it when they queue work, under m_queue_mutex; the command processor spins on it.

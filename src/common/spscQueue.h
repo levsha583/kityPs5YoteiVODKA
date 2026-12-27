@@ -101,6 +101,12 @@ public:
 
 	void Publish(uint64_t value) noexcept { m_value.store(value, std::memory_order_release); }
 
+	// A hint for an extra notification only. The unconditional periodic and
+	// pre-sleep Notify calls still provide the registration and wake guarantees.
+	[[nodiscard]] bool ReachedSleeper77(uint64_t published) const noexcept {
+		return m_wait_target.load(std::memory_order_relaxed) <= published;
+	}
+
 	void Notify() noexcept {
 		std::atomic_thread_fence(std::memory_order_seq_cst);
 		auto registered = m_wait_target.load(std::memory_order_relaxed);
