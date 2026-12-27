@@ -1537,7 +1537,7 @@ void NoteInvalidateProtectMerge(bool merged) {
 
 // Diagnostic only. Group attempts into single writes so logging does not flush stderr per fault.
 // Each row records completed presents, exact guest range, queue and execution ns, path, retry index,
-// flags (eligible, pending eager, unregistered, handed back), steady-clock call start ns, caller and
+// flags (eligible, pending eager, unregistered, handed back, V76 backlog), steady-clock call start ns, caller and
 // worker thread IDs. The queue interval ends at the existing ExecTimer start. Omit a partial final block.
 struct InvalidateTrace {
 	const RingCensus::Request* request = nullptr;
@@ -1582,6 +1582,25 @@ struct InvalidateTrace {
 	}
 };
 } // namespace
+
+// A single additional hand-back for a retried write to a page dirtied again
+// after an eager copy. Only the guest caller waits for already submitted work.
+// A hot-window generation is a scheduling hint, never authorization to read.
+template <class Entries, class Hot>
+static uint64_t InvalidateBacklog76(const Entries& entries, const Hot& hot, uint64_t page, uint64_t last,
+                                     uint64_t current, uint64_t known) {
+	if (last == 0 || current <= known || current - known <= 2 || current - 1 <= last) return 0;
+	const uint64_t end = page + TRACKER_PAGE_SIZE;
+	if (end <= page || hot.start > page || hot.end < end) return 0;
+	bool redirtied = false;
+	for (const auto& entry: entries) {
+		if (!EagerEntryOverlaps(entry, page, end)) continue;
+		if (!entry.done || !entry.done->load(std::memory_order_acquire)) return 0;
+		if (entry.tick == last && entry.start == hot.start && entry.end == hot.end &&
+		    entry.generation < hot.generation) redirtied = true;
+	}
+	return redirtied ? current - 1 : 0;
+}
 
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 	KYTY_PROFILER_BLOCK("BufferCache::ReadMemory");
@@ -1748,6 +1767,33 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			const bool ring_all_dead = caller_eligible && is_write && RingBytesAllDead(vaddr);
 			if (caller_eligible && !ring_all_dead) {
 				const auto plan = PlanCallerWait(vaddr, size, is_write);
+				// V76 never consumes the old copy, clears dirty state or records a new command.
+				// SendCommandSync retries from scratch, including all writer and buffer lookups.
+				if (plan.tick == 0 && is_write && allow_defer && attempt == 1 && size == 1 &&
+				    m_scheduler.Active() && !m_scheduler.Current().IsInvalid()) {
+					static const bool enabled = [] {
+						const char* v = std::getenv("KYTY_INVALIDATE_BACKLOG");
+						return v != nullptr && v[0] == '1' && v[1] == 0;
+					}();
+					const uint64_t page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+					if (enabled && page + TRACKER_PAGE_SIZE > page &&
+					    m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
+					    m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE) &&
+					    !HasBarPendingOverlap(page, page + TRACKER_PAGE_SIZE)) {
+						const auto slot = m_hot_read_index.find(vaddr & ~uint64_t {65535});
+						if (slot != m_hot_read_index.end() && slot->second < m_hot_reads.size()) {
+							const auto tick = InvalidateBacklog76(m_eager_readbacks, m_hot_reads[slot->second], page,
+							                                      last_tick, m_scheduler.CurrentTick(),
+							                                      m_scheduler.GetMasterSemaphore().KnownGpuTick());
+							if (tick && !m_scheduler.IsFree(tick)) {
+								*defer = tick;
+								caller_timer.deferred = true;
+								exec_timer.trace.flags |= 16u;
+								return;
+							}
+						}
+					}
+				}
 				if (plan.fallback != CallerFallback::None) {
 					m_caller_stats.fallback[static_cast<uint32_t>(plan.fallback)].fetch_add(1, std::memory_order_relaxed);
 				}
