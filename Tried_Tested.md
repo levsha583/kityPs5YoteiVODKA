@@ -354,3 +354,10 @@ ebind_buf -5.5%, prep_today -5.4%), sync_buf did NOT drop (2.25 -> 2.41 ms), AND
 - V76 df1c5a9, BufferCache::ReadMemory. Moving a bounded wait to the caller missed the slow frames. Keep disabled. Reconsider only with evidence of reduced end-to-end latency.
 - V77 f0988ae, GuestGpu::ExecutionThread and WaitForOperations. Earlier notification retained execution ordering. Route p99 reached 219.2 ms. Check when producers publish work before changing wakeups again.
 - V77 3a176f9, Image::FindView and GraphicContext::TakeRecycledImageView / ParkRecycledImageView. Eight extra slots for one image class gave 739 additional-slot hits. Route p99 was 206.4 ms. Repeat only with a reproducible creation stall and full visual checks. See PERFORMANCE.md.
+
+### 2026-12-28 · Yōtei 4K · V78–V86
+
+- Keep Fast (lab 74602eb). V78 a35d2c0 reduced redundant callbacks, but p99 reached 234.6 ms. V79 8602ed0 and V80 4208b26 submitted ready prefixes. Full-route p99 reached 214.5 and 228.3 ms. Revisit only if measurements show less waiting on subsequent ticks.
+- V81 4a3697c and Gate d3cef6e tested release boundaries. V82 repeats found 407 and 413 splits in the presentation case and no compute splits at the first eligible boundary. Sync exceeded 7.69 ms in both presentation runs.
+- V83–V85 measured RecordGraphicsBindings, CommitBindings and RebindBuffers. Keeping the original storage range and shared offset correction produced zero additional compatible pairs. Keep Batch disabled.
+- V86 (k16-pages86, derived from 74602eb) specialized PageManager::Impl::UpdateRegionWatchers for contiguous read tracking. Preserve AddDelta overflow checks, the exact Protect span and the region lock. The two runs reached 9.539 and 9.233 FPS with p99 of 195.4 and 213.2 ms. Keep isolated until gains repeat at comparable workload and visual correctness is verified.
