@@ -332,6 +332,22 @@ struct PageManager::Impl {
 	void UpdateRegionWatchers(Region& region, uint64_t base_addr, size_t first, size_t last,
 	                          const RegionBits* mask = nullptr) {
 		SpinGuard lock(region.lock);
+		if constexpr (track && is_read && !masked) {
+			// Every page in the contiguous run ends at NoAccess. AddDelta still checks
+			// every page for overflow. Only the image watch can already block access.
+			for (size_t i = first; i < last; ++i) {
+				region.pages[i].AddDelta<1, true>(base_addr + i * PAGE_SIZE);
+			}
+			// Preserve the exact span of the original run, including interior
+			// image-watched pages but excluding unchanged pages at either end.
+			const auto* image = region.image_read.data();
+			while (first < last && ImageBit(image, first)) ++first;
+			while (first < last && ImageBit(image, last - 1)) --last;
+			if (first < last) {
+				Protect(base_addr + first * PAGE_SIZE, (last - first) * PAGE_SIZE, Common::VirtualMemory::Mode::NoAccess);
+			}
+			return;
+		}
 		auto      perms                 = PermsOf(region, first);
 		uint64_t  range_begin           = 0;
 		uint64_t  range_bytes           = 0;
