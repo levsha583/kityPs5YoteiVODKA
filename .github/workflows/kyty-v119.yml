@@ -1,0 +1,873 @@
+name: Kyty V119 Windows
+'on':
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/kyty-v119.yml']
+permissions:
+  contents: read
+jobs:
+  v119:
+    outputs:
+      sha256: ${{ steps.verify.outputs.sha256 }}
+    runs-on: windows-2022
+    timeout-minutes: 210
+    steps:
+      - name: Fetch verified base for V119
+        uses: actions/checkout@v4
+        with:
+          repository: levsha583/kityPs5YoteiVODKA
+          ref: 56e746fd1565e49af3bb1fa213f52d3549780782
+          path: base
+          persist-credentials: false
+      - name: Apply V119 to the index and verify the resulting tree
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tree = git -C base rev-parse HEAD:
+          if ($tree -ne 'c5463bcc66d7ac49cac3aff55f880429f7f55556') { throw 'Wrong source' }
+          New-Item -ItemType Directory -Path kit,assets,assets/images,assets/sounds -Force | Out-Null
+          # Only renderComputeTrace.cpp changes. Preserve tabs and line endings when pasted in a browser.
+          $delta = @'
+          ZGlmZiAtLWdpdCBhL3NyYy9ncmFwaGljcy9ob3N0X2dwdS9yZW5kZXJlci9yZW5kZXJDb21wdXRlVHJhY2UuY3BwIGIvc3JjL2dyYXBoaWNz
+          L2hvc3RfZ3B1L3JlbmRlcmVyL3JlbmRlckNvbXB1dGVUcmFjZS5jcHAKaW5kZXggNmQyZTUyMDE4YTNmNjVhOWYxYjJiZjU0ZDYwNjdmNTgz
+          MWZlZWU4OC4uYzYwM2NjOWQ4MDNkMjZjNmFmNjE3NThmYzA3MTE2NjQxY2RhZGZmYiAxMDA2NDQKLS0tIGEvc3JjL2dyYXBoaWNzL2hvc3Rf
+          Z3B1L3JlbmRlcmVyL3JlbmRlckNvbXB1dGVUcmFjZS5jcHAKKysrIGIvc3JjL2dyYXBoaWNzL2hvc3RfZ3B1L3JlbmRlcmVyL3JlbmRlckNv
+          bXB1dGVUcmFjZS5jcHAKQEAgLTc2LDYgKzc2LDY4IEBAIHN0YXRpYyBzdGQ6OnVub3JkZXJlZF9tYXA8dWludDY0X3QsIFJvdz4mIFJvd3Mo
+          KSB7CiAJc3RhdGljIHN0ZDo6dW5vcmRlcmVkX21hcDx1aW50NjRfdCwgUm93PiByb3dzOwogCXJldHVybiByb3dzOwogfQorCisvLyBWMTE5
+          OiByZXRhaW4gdGhlIGV4aXN0aW5nIGNlbnN1cyB3aW5kb3cgYW5kIHRpbWVycy4gTmV2ZXIgYXNzaWduIGFuIHVua25vd24KKy8vIHByb2dy
+          YW0gdG8gdGhlIHByZWNlZGluZyBoYXNoIGF0IHRoZSBzYW1lIGd1ZXN0IGFkZHJlc3MuCituYW1lc3BhY2UgQmRhMTE5IHsKK2NvbnN0ZXhw
+          ciBzaXplX3QgSW5kZXggPSBzdGF0aWNfY2FzdDxzaXplX3Q+KERpc3BhdGNoU3ViOjpCZGFSYW5nZXMpOworc3RydWN0IEVudHJ5IHsKKwl1
+          aW50NjRfdCBoYXNoID0gMCwgY291bnQgPSAwLCBmdWxsID0gMCwgbnMgPSAwLCBmdWxsX25zID0gMDsKKwl1aW50MzJfdCBraW5kID0gMDsK
+          K307CitzdGF0aWMgYm9vbCBFbmFibGVkKCkgeworCXN0YXRpYyBjb25zdCBib29sIGVuYWJsZWQgPSBbXSB7CisJCWNvbnN0IGNoYXIqIHZh
+          bHVlID0gc3RkOjpnZXRlbnYoIktZVFlfVjExOV9DT1NUIik7CisJCXJldHVybiB2YWx1ZSAhPSBudWxscHRyICYmIHZhbHVlWzBdID09ICcx
+          JyAmJiB2YWx1ZVsxXSA9PSAnXDAnOworCX0oKTsKKwlyZXR1cm4gZW5hYmxlZDsKK30KKy8vIFNhbWUgR1BVIHRocmVhZCBhcyBLaW5kcygp
+          LiBCb3VuZCBwcm9iaW5nIGFuZCBrZWVwIGNvbGxpc2lvbnMgZXhwbGljaXQuCitzdGF0aWMgc3RkOjphcnJheTxFbnRyeSwgMjA0OD4gZW50
+          cmllcyB7fTsKK3N0YXRpYyBzdGQ6OmFycmF5PEVudHJ5LCA0PiBvdmVyZmxvdyB7fTsKK3N0YXRpYyB2b2lkIE5vdGUodWludDY0X3QgaGFz
+          aCwgdWludDMyX3Qga2luZCwgYm9vbCBmdWxsKSB7CisJY29uc3QgdWludDY0X3QgbnMgPSB0X2Rpc3BhdGNoX3N1Yl9uc1tJbmRleF07CisJ
+          Y29uc3Qgc2l6ZV90IHNsb3QgPSAoaGFzaCBeIChoYXNoID4+IDI5dSkgXiAoaGFzaCA+PiA0N3UpIF4gKGtpbmQgKiAyNTd1KSkgJiAyMDQ3
+          dTsKKwlFbnRyeSogZHN0ID0gJm92ZXJmbG93W2tpbmRdOworCWZvciAoc2l6ZV90IGkgPSAwOyBpIDwgMTY7ICsraSkgeworCQlhdXRvJiBl
+          ID0gZW50cmllc1soc2xvdCArIGkpICYgMjA0N3VdOworCQlpZiAoZS5jb3VudCA9PSAwIHx8IChlLmhhc2ggPT0gaGFzaCAmJiBlLmtpbmQg
+          PT0ga2luZCkpIHsKKwkJCWRzdCA9ICZlOworCQkJZS5oYXNoID0gaGFzaDsKKwkJCWJyZWFrOworCQl9CisJfQorCWRzdC0+a2luZCA9IGtp
+          bmQ7CisJKytkc3QtPmNvdW50OworCWRzdC0+bnMgKz0gbnM7CisJaWYgKGZ1bGwpIHsKKwkJKytkc3QtPmZ1bGw7CisJCWRzdC0+ZnVsbF9u
+          cyArPSBuczsKKwl9Cit9CitzdGF0aWMgdm9pZCBGbHVzaCh1aW50MzJfdCBmaXJzdCwgdWludDMyX3QgZW5kKSB7CisJc3RhdGljIHVpbnQ2
+          NF90IHdpbmRvdyA9IDA7CisJdXNpbmcgVSA9IHVuc2lnbmVkIGxvbmcgbG9uZzsKKwljb25zdCBVIGlkID0gKyt3aW5kb3c7CisJdWludDMy
+          X3Qgcm93cyA9IDA7CisJYXV0byBlbWl0ID0gWyZdKEVudHJ5JiBlLCB1bnNpZ25lZCBzcGlsbCkgeworCQlpZiAoIWUuY291bnQpIHJldHVy
+          bjsKKwkJc3RkOjpmcHJpbnRmKHN0ZGVyciwgIlYxMTkgcm93PSVsbHUgJXUgJXUgJTAxNmxseCAlbGx1ICVsbHUgJWxsdSAlbGx1XG4iLCBp
+          ZCwgZS5raW5kLCBzcGlsbCwKKwkJICAgICAgICAgICAgIFUoZS5oYXNoKSwgVShlLmNvdW50KSwgVShlLmZ1bGwpLCBVKGUubnMpLCBVKGUu
+          ZnVsbF9ucykpOworCQkrK3Jvd3M7CisJCWUgPSB7fTsKKwl9OworCWZvciAoYXV0byYgZTogZW50cmllcykgZW1pdChlLCAwKTsKKwlmb3Ig
+          KGF1dG8mIGU6IG92ZXJmbG93KSBlbWl0KGUsIDEpOworCWZvciAodW5zaWduZWQgaSA9IDA7IGkgPCA0OyArK2kpIHsKKwkJY29uc3QgYXV0
+          byYgayA9IEtpbmRzKClbaV07CisJCXN0ZDo6ZnByaW50ZihzdGRlcnIsICJWMTE5IGNoZWNrPSVsbHUgJXUgJWxsdSAlbGx1ICVsbHVcbiIs
+          IGlkLCBpLCBVKGsuY291bnQpLCBVKGsuZnVsbCksIFUoay5zdWJfbnNbSW5kZXhdKSk7CisJfQorCVUgdG90YWxfbnMgPSAwOworCWZvciAo
+          Y29uc3QgYXV0byYgcGFpcjogUm93cygpKSB0b3RhbF9ucyArPSBwYWlyLnNlY29uZC5zdWJfbnNbSW5kZXhdOworCXN0ZDo6ZnByaW50Zihz
+          dGRlcnIsICJWMTE5IGVuZD0lbGx1ICV1ICV1ICV1ICVsbHVcbiIsIGlkLCBmaXJzdCwgZW5kLCByb3dzLCB0b3RhbF9ucyk7Cit9Cit9IC8v
+          IG5hbWVzcGFjZSBCZGExMTkKIH0gLy8gbmFtZXNwYWNlCiAKIHZvaWQgRGlzcGF0Y2hDZW5zdXNUaW1lcjo6U3RhcnQoKSB7CkBAIC0xNDks
+          NiArMjExLDcgQEAgdm9pZCBEaXNwYXRjaENlbnN1c1RpbWVyOjpGaW5pc2goKSB7CiAJCWJvb2wgZnVsbCA9IHRydWU7CiAJCWZvciAodWlu
+          dDMyX3QgaSA9IDE7IGkgPCBrTWFya3M7IGkrKykgZnVsbCA9IGZ1bGwgJiYgbV9tYXJrc1tpXSA+PSBtX21hcmtzW2kgLSAxXTsKIAkJZnVs
+          bCA9IGZ1bGwgJiYgbV9tYXJrc1trTWFya3MgLSAxXSAhPSBzdGQ6OmNocm9ubzo6c3RlYWR5X2Nsb2NrOjp0aW1lX3BvaW50IHt9OworCQlp
+          ZiAoQmRhMTE5OjpFbmFibGVkKCkpIEJkYTExOTo6Tm90ZShtX2hhc2gsIG1fa2luZCAmIDN1LCBmdWxsKTsKIAkJaWYgKGZ1bGwpIHsKIAkJ
+          CWsuZnVsbCsrOwogCQkJZm9yICh1aW50MzJfdCBpID0gMDsgaSArIDEgPCBrTWFya3M7IGkrKykgay5waGFzZV9uc1tpXSArPSBuc19vZiht
+          X21hcmtzW2kgKyAxXSAtIG1fbWFya3NbaV0pOwpAQCAtMTgzLDYgKzI0Niw3IEBAIHZvaWQgRGlzcGF0Y2hDZW5zdXNUaW1lcjo6RmluaXNo
+          KCkgewogCWlmIChub3cgLSB3aW5kb3cgPCBzdGQ6OmNocm9ubzo6c2Vjb25kcyg1KSkgcmV0dXJuOwogCWNvbnN0IHVpbnQzMl90IGZyYW1l
+          ICA9IERlYnVnUHJlc2VudENvdW50KCkubG9hZCgpOwogCWNvbnN0IGRvdWJsZSAgIGZyYW1lcyA9IGZyYW1lID4gZnJhbWVfc3RhcnQgPyBz
+          dGF0aWNfY2FzdDxkb3VibGU+KGZyYW1lIC0gZnJhbWVfc3RhcnQpIDogMS4wOworCWlmIChCZGExMTk6OkVuYWJsZWQoKSkgQmRhMTE5OjpG
+          bHVzaChmcmFtZV9zdGFydCwgZnJhbWUpOwogCXdpbmRvdyAgICAgICAgICAgICAgICA9IG5vdzsKIAlmcmFtZV9zdGFydCAgICAgICAgICAg
+          PSBmcmFtZTsKIAlzdGQ6OnZlY3RvcjxzdGQ6OnBhaXI8dWludDY0X3QsIFJvdz4+IHJvd3MoUm93cygpLmJlZ2luKCksIFJvd3MoKS5lbmQo
+          KSk7Cg==
+          '@
+          [IO.File]::WriteAllBytes((Join-Path $PWD 'kit/V119.diff'), [Convert]::FromBase64String($delta))
+          if ((Get-FileHash kit/V119.diff).Hash -ne '1a6f62a8314b97e8351192d193b0653f23ba117e3a7a384ef3be470e217ed2ea') { throw 'Patch checksum' }
+          git -C base apply --cached --whitespace=nowarn ../kit/V119.diff
+          if ($LASTEXITCODE -ne 0) { throw 'Patch rejected' }
+          $tree = git -C base write-tree
+          if ($tree -ne '4a48ba5e1c05a1aae7728949f6bf270e695813cd') { throw 'Wrong V119 source' }
+          Copy-Item base/LICENSE .
+          Copy-Item base/LICENSES . -Recurse
+          Copy-Item base/3rdparty/winpthread/COPYING LICENSES/winpthread.txt
+          Copy-Item base/assets/fonts,base/assets/cursors assets -Recurse
+          Copy-Item base/assets/images/loading-valley.jpg assets/images/
+          Copy-Item base/assets/sounds/trophy-unlock.wav assets/sounds/
+          $env:GIT_AUTHOR_DATE = $env:GIT_COMMITTER_DATE = '2027-01-01T00:00:00Z'
+          $id = git -C base -c user.name=Kyty -c user.email=build@example.invalid commit-tree $tree -m 'V119 8389979 on public 56e746f'
+          if ($LASTEXITCODE -ne 0) { throw 'commit-tree' }
+          git -C base update-ref refs/heads/v119 $id
+          if ($LASTEXITCODE -ne 0) { throw 'ref' }
+          git -C base bundle create ../kit/V119.bundle refs/heads/v119
+          if ($LASTEXITCODE -ne 0) { throw 'bundle' }
+      - name: Install glslang with optimizer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:VCPKG_INSTALLATION_ROOT
+          if (!$root) { $root = 'C:\vcpkg' }
+          & "$root\vcpkg.exe" install 'glslang[tools,opt]:x64-windows'
+          if ($LASTEXITCODE -ne 0) { throw 'glslang' }
+          $tools = "$root\installed\x64-windows\tools\glslang"
+          if (!(Test-Path "$tools\glslang*.exe")) { throw 'glslang tools missing' }
+          "$root\installed\x64-windows\bin" >> $env:GITHUB_PATH
+          $tools >> $env:GITHUB_PATH
+      - name: Write kit/Launcher.cs
+        shell: pwsh
+        run: |
+          @'
+          // SPDX-License-Identifier: GPL-2.0-only
+          using System;
+          using System.IO;
+          using System.Text;
+          using System.Globalization;
+          using System.Collections.Generic;
+          using System.Diagnostics;
+          using System.Drawing;
+          using System.Linq;
+          using System.Text.RegularExpressions;
+          using System.Threading;
+          using System.Windows.Forms;
+          using System.IO.Compression;
+          using System.Security.Cryptography;
+
+          static class Trial {
+              public static readonly string[] Map = {
+                  "LeftStickUp=W","LeftStickLeft=A","LeftStickDown=S","LeftStickRight=D",
+                  "RightStickUp=I","RightStickLeft=J","RightStickDown=K","RightStickRight=L",
+                  "Up=Up","Down=Down","Right=Right","Left=Left","Cross=Space","Circle=C",
+                  "Square=F","Triangle=E","L1=Q","R1=R","L2=Mouse:Right","R2=Mouse:Left",
+                  "L3=Left Shift","R3=Mouse:Middle","Options=Return","TouchPad=Tab",
+                  "TouchPadRight=Backspace","TouchPadMode=F6","GyroToggle=G"
+              };
+              public static string Hash(string file) {
+                  using(var sha=SHA256.Create()) using(var s=File.OpenRead(file))
+                      return BitConverter.ToString(sha.ComputeHash(s)).Replace("-","");
+              }
+              public static string VerifyBuild(string root,bool stamp=false) {
+                  var exe=Path.Combine(root,"kyty_emulator.exe");
+                  var file=Path.Combine(root,"V119.sha256");
+                  string hash=Hash(exe);
+                  if(!stamp && (!File.Exists(file)||File.ReadAllText(file).Trim()!=hash))
+                      throw new IOException("EXE не совпадает с комплектом V119. Распакуйте ZIP в новую папку.");
+                  const string key="KYTY_V119_COST\0";
+                  byte[] data=new byte[65536+key.Length];
+                  int keep=0;
+                  using(var input=File.OpenRead(exe)) {
+                      int n;
+                      while((n=input.Read(data,keep,65536))>0){
+                          int size=n+keep;
+                          if(Encoding.ASCII.GetString(data,0,size).Contains(key)) {
+                              if(stamp) File.WriteAllText(file,hash+Environment.NewLine,Encoding.ASCII);
+                              return hash;
+                          }
+                          keep=Math.Min(key.Length-1,size);
+                          Buffer.BlockCopy(data,size-keep,data,0,keep);
+                      }
+                  }
+                  throw new IOException("В EXE отсутствует переключатель V119. Старый Fast не подходит.");
+              }
+              public static bool Valid(string path) {
+                  return !String.IsNullOrWhiteSpace(path) && Path.IsPathRooted(path) &&
+                      ((Directory.Exists(path) && File.Exists(Path.Combine(path,"eboot.bin")) &&
+                        Directory.Exists(Path.Combine(path,"sce_sys"))) ||
+                       (File.Exists(path) && path.EndsWith(".zar",StringComparison.OrdinalIgnoreCase)));
+              }
+              public static string Resolve(string path) {
+                  if(File.Exists(path) && String.Equals(Path.GetFileName(path),"eboot.bin",StringComparison.OrdinalIgnoreCase))
+                      path=Path.GetDirectoryName(path);
+                  if(Valid(path)) return path;
+                  if(Directory.Exists(path)) {
+                      var choices=Directory.EnumerateDirectories(path).Where(Valid).Take(2).ToArray();
+                      if(choices.Length==1) return choices[0];
+                  }
+                  throw new IOException("Выберите папку с eboot.bin и sce_sys или файл .zar. Если игр несколько, откройте нужную подпапку.");
+              }
+              static string Quote(string s) {
+                  if(s.IndexOfAny(new char[]{'"','\n','\r','\0'})>=0) throw new ArgumentException("Недопустимый путь.");
+                  return "\""+s+new string('\\',s.Length-s.TrimEnd('\\').Length)+"\"";
+              }
+              public static ProcessStartInfo Start(string root,string game,string hints,bool prep,int sensitivity,bool amd,bool profile=false) {
+                  if(!Valid(game)) throw new IOException("Папка игры недоступна. Выберите игру заново.");
+                  var p=new ProcessStartInfo(Path.Combine(root,"kyty_emulator.exe"));
+                  p.UseShellExecute=false; p.WorkingDirectory=root; p.CreateNoWindow=true;
+                  p.RedirectStandardOutput=p.RedirectStandardError=p.RedirectStandardInput=true;
+                  foreach(string k in p.EnvironmentVariables.Keys.Cast<string>().ToArray())
+                      if(k.StartsWith("KYTY_",StringComparison.OrdinalIgnoreCase)) p.EnvironmentVariables.Remove(k);
+                  foreach(string key in ("FAST_VERIFY_CACHE V72_VERTEX V73_FAST PERF_DRAW_BATCHING PERF_RESOURCE_POOLS GPL PERF_JOIN_NEIGHBORS PERF_SAME_TICK_GROWTH PERF_TABLE_ASYNC SHADER_PRECOMPILE").Split(' '))
+                      p.EnvironmentVariables["KYTY_"+key]="1";
+                  foreach(string key in ("V110_SIZES V107_AUDIT V109C_EQUAL V73_BATCH WEAVE INVALIDATE_BACKLOG DLSS_FG DLSS_SR PERF_TABLE_GPL SPECULATE").Split(' '))
+                      p.EnvironmentVariables["KYTY_"+key]="0";
+                  p.EnvironmentVariables["KYTY_RESOLVE_HELPERS"]="2";
+                  string args="--game "+Quote(game)+" --shader-cache"+(amd?" --amd-cpu":"");
+                  if(prep) {
+                      args+=" --precompile-only --precompile-threads 4";
+                      if(!String.IsNullOrEmpty(hints)) {
+                          if(!File.Exists(hints)||!hints.EndsWith(".kyhints",StringComparison.OrdinalIgnoreCase))
+                              throw new IOException("Выберите доступный файл .kyhints.");
+                          args+=" --import-hints "+Quote(hints);
+                      }
+                  } else {
+                      p.EnvironmentVariables["KYTY_TRACE_FRAMETIME"]="1";
+                      if(profile){
+                          p.EnvironmentVariables["KYTY_V119_COST"]="1";
+                          p.EnvironmentVariables["KYTY_TRACE_DISPATCH_CENSUS"]="1";
+                      }
+                      args+=" --fullscreen --hide-cursor --keyboard-player 0";
+                      foreach(var m in Map) args+=" --keymap "+Quote(m);
+                      args+=" --keymap MouseSensitivity="+(sensitivity/10.0).ToString("0.0",CultureInfo.InvariantCulture);
+                  }
+                  p.Arguments=args;
+                  return p;
+              }
+              public static readonly string[] Included = {
+                  "Launcher.exe","kit/Launcher.cs","kit/Build.cmd","kit/V119.bundle","kit/V119.diff","kit/BUILD.txt","V119.sha256",
+                  "README.txt","LICENSE","libwinpthread-1.dll","kyty_emulator.exe",
+                  "assets/cursors/drawing.png","assets/cursors/hand.png","assets/fonts/CormorantGaramond-SemiBold.ttf",
+                  "assets/fonts/JetBrainsMono-Regular.ttf","assets/fonts/Manrope-Regular.ttf",
+                  "assets/sounds/trophy-unlock.wav","assets/images/loading-valley.jpg",
+                  "LICENSES/winpthread.txt","LICENSES/opus.txt","LICENSES/SDL.txt","LICENSES/AMD-GPU-MR-ISA-MIT.txt","LICENSES/GPL-3.0.txt","LICENSES/Kyty-MIT.txt",
+                  "LICENSES/LGPL-3.0-Qt.txt","LICENSES/OFL-1.1-CormorantGaramond.txt",
+                  "LICENSES/OFL-1.1-JetBrainsMono.txt","LICENSES/OFL-1.1-Manrope.txt","LICENSES/Qt-NOTICE.txt"
+              };
+              public static void Pack(string root,string name) {
+                  VerifyBuild(root);
+                  using(var fs=new FileStream(name,FileMode.CreateNew,FileAccess.Write))
+                  using(var z=new ZipArchive(fs,ZipArchiveMode.Create)) {
+                      foreach(var f in Included) {
+                          string path=Path.Combine(root,f);
+                          if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0) throw new IOException(f);
+                          z.CreateEntryFromFile(path,f,CompressionLevel.Optimal);
+                      }
+                  }
+              }
+          }
+
+          sealed class Session {
+              public int Total=-1, Done, Cached;
+              public bool Complete, Rejected, Profile;
+              readonly StringBuilder census=new StringBuilder();
+              bool damaged;
+              int windows;
+              static readonly Regex Cost=new Regex(@"\AV119 (?:row=[0-9]+ [0-3] [01] [0-9a-f]{16}(?: [0-9]+){4}|check=[0-9]+ [0-3](?: [0-9]+){3}|end=[0-9]+(?: [0-9]+){4})\z");
+              public string Video="unknown", Phase="Подготовка…";
+              public List<double> Times=new List<double>();
+              static readonly Regex Frames=new Regex(@"FRAMETIME frame=(\d+) ms=(\d+\.\d+)");
+              static readonly Regex Size=new Regex(@"VIDEOOUT_REGISTER .*? (\d+x\d+) pitch=");
+              static int Number(string line,string field,int fallback) {
+                  var m=Regex.Match(line,@"\b"+field+@"=(\d+)"); int x;
+                  return m.Success && int.TryParse(m.Groups[1].Value,out x)?x:fallback;
+              }
+              public void Line(string line) {
+                  if(line==null) return;
+                  if(Profile && line.Contains("V119 ")){
+                      if(line.Length>240 || census.Length+line.Length+2>8388608 || !Cost.IsMatch(line))damaged=true;
+                      if(!damaged) {
+                          census.AppendLine(line);
+                          if(line.StartsWith("V119 end=",StringComparison.Ordinal))++windows;
+                      }
+                      return;
+                  }
+                  if(line.Contains("FRAMETIME frame=")) {
+                      var m=Frames.Match(line); double t;
+                      if(m.Success && m.Groups[1].Value!="1" && Double.TryParse(m.Groups[2].Value,NumberStyles.AllowDecimalPoint,CultureInfo.InvariantCulture,out t) && t>0) Times.Add(t);
+                  } else if(line.Contains("VIDEOOUT_REGISTER ")) {
+                      var m=Size.Match(line); if(m.Success) Video=m.Groups[1].Value;
+                  } else if(line.Contains("PRECOMPILE_")) {
+                      if(line.Contains("PRECOMPILE_HINTS_IGNORED")||line.Contains("kind=import status=failed")) Rejected=true;
+                      if(line.Contains("PRECOMPILE_DONE ")) Complete=line.Contains("status=complete ")&&line.Contains("saved=1");
+                      if(line.Contains("PRECOMPILE_START ")||line.Contains("PRECOMPILE_PROGRESS ")||line.Contains("PRECOMPILE_DONE ")) {
+                          Total=Number(line,"total",Total); Done=Number(line,"done",Done); Cached=Number(line,"cached",Cached);
+                          Phase=line.Contains("phase=save")?"Сохранение кэша…":"Шейдеры    "+Done+" / "+Total+"    •    В кэше "+Cached;
+                      }
+                  }
+              }
+              public string Summary(int exit) {
+                  if(exit==3) return "Компиляция остановлена. Можно продолжить позже.";
+                  if(exit==4) return "Ошибка сохранения кэша. Проверьте место на диске и доступ к папке.";
+                  if(exit==2) return "Кэш недоступен. Проверьте версию игры и доступ к папке.";
+                  if(exit!=0||!Complete) return "Компиляция не подтверждена. Код "+exit+". Проверьте журнал.";
+                  if(Rejected) return "Подсказки не подошли. Обработаны только локальные записи.";
+                  if(Total==0 && Cached==0) return "Кэш пуст. Запустите игру или добавьте совместимый .kyhints.";
+                  return "Готово. Обработано "+Done+", уже в кэше "+Cached+".";
+              }
+              public string Report(int exit,string hash) {
+                  var b=new StringBuilder("V119 8389979 | all presented intervals incl. menus | manual run\r\n");
+                  b.AppendLine("exe_sha256="+hash).AppendLine("exit="+exit).AppendLine("last_videoout="+Video);
+                  b.AppendLine("intervals="+Times.Count);
+                  if(Times.Count>0) {
+                      var t=Times.OrderBy(x=>x).ToArray();
+                      b.AppendFormat(CultureInfo.InvariantCulture,"seconds={0:F3}\r\nfps={1:F3}\r\np99_ms={2:F1}\r\nge200={3}\r\ngt250={4}\r\n",
+                          t.Sum()/1000,1000*t.Length/t.Sum(),t[(int)Math.Ceiling(t.Length*.99)-1],t.Count(x=>x>=200),t.Count(x=>x>250));
+                  }
+                  b.AppendLine("KYTY_V119_COST="+(Profile?"1":"0"));
+                  if(Profile){
+                      b.AppendLine("bda_windows="+windows);
+                      b.AppendLine("bda_capture="+(damaged?"invalid":windows>0?"recorded":"empty"));
+                      if(!damaged && windows>0)b.Append(census.ToString());
+                  }
+                  return b.ToString();
+              }
+          }
+          '@ | Set-Content -LiteralPath kit/Launcher.cs -Encoding utf8
+      - name: Write kit/Launcher.cs
+        shell: pwsh
+        run: |
+          @'
+          sealed class Launcher : Form {
+              static readonly string Root=AppDomain.CurrentDomain.BaseDirectory;
+              static string At(string file){return Path.Combine(Root,file);}
+              static bool Ready {get{return File.Exists(At("kyty_emulator.exe"))&&File.Exists(At("libwinpthread-1.dll"));}}
+              static readonly Color Gold=Color.FromArgb(245,192,87), Pale=Color.FromArgb(188,202,213), Ink=Color.FromArgb(19,26,34);
+              string game="", hints="";
+              Label path, state, sense;
+              ProgressBar progress;
+              Button add,archive,compile,play,show,pack,import,stop,build;
+              TrackBar speed;
+              CheckBox amd,profile;
+              bool busy;
+              Process child;
+              System.Windows.Forms.Timer refresh=new System.Windows.Forms.Timer();
+              Session session;
+              T Put<T>(T c,int x,int y,int w,int h) where T:Control {
+                  c.SetBounds(x,y,w,h); Controls.Add(c); return c;
+              }
+              Label TextAt(string text,int x,int y,int w,int h,float size,Color color) {
+                  return Put(new Label{Text=text,AutoEllipsis=true,UseMnemonic=false,ForeColor=color,
+                      Font=new Font("Segoe UI",size),TextAlign=ContentAlignment.MiddleLeft},x,y,w,h);
+              }
+              Button ActionAt(string text,int x,int y,int width,Action action,bool primary=false) {
+                  var b=Put(new Button{Text=text,BackColor=primary?Gold:Color.FromArgb(44,59,73),
+                      ForeColor=primary?Ink:Color.White,Cursor=Cursors.Hand,FlatStyle=FlatStyle.Flat},x,y,width,42);
+                  b.FlatAppearance.BorderSize=0;
+                  b.Click+=delegate{try{action();}catch(Exception ex){Error(ex.Message);}};
+                  return b;
+              }
+              void Error(string msg) {MessageBox.Show(this,msg,"Kyty  •  V119",MessageBoxButtons.OK,MessageBoxIcon.Warning);}
+              void Save() {
+                  File.WriteAllLines(At("local-settings.txt"),new[]{game,speed.Value.ToString(),amd.Checked?"1":"0"});
+              }
+              void Choose(string file) {
+                  game=Trial.Resolve(file); hints=""; Save(); UpdateButtons();
+                  state.Text="Игра добавлена. Без списка шейдеров можно сразу нажать «Играть».";
+                  if(!Ready) state.Text="Игра добавлена. Сначала соберите эмулятор через GitHub или на ПК.";
+              }
+              void UpdateButtons() {
+                  bool ready=Ready, available=Trial.Valid(game);
+                  path.Text=game.Length==0?"Папка с eboot.bin и sce_sys   /   файл .zar":game;
+                  add.Enabled=archive.Enabled=speed.Enabled=amd.Enabled=profile.Enabled=!busy;
+                  play.Enabled=compile.Enabled=import.Enabled=ready&&available&&!busy;
+
+                  build.Visible=!ready; build.Enabled=!busy;
+                  show.Visible=ready; show.Enabled=!busy;
+                  play.Text=ready?"Играть":"Нужен эмулятор";
+                  pack.Text=ready?"Создать ZIP":"Сборка в GitHub";
+                  pack.Enabled=!busy;
+                  if(!busy) {stop.Visible=false; progress.Style=ProgressBarStyle.Blocks; progress.Value=0;}
+              }
+              string Browse(string filter) {
+                  using(var d=new OpenFileDialog{Filter=filter,RestoreDirectory=true})
+                      return d.ShowDialog(this)==DialogResult.OK?d.FileName:null;
+              }
+              void ShowLog() {
+                  if(File.Exists(At("last-run.log"))) Process.Start(Path.Combine(Environment.SystemDirectory,"notepad.exe"),"\""+At("last-run.log")+"\"");
+                  else Error("Журнал появится после запуска.");
+              }
+              void Package() {
+                  if(!Ready) {
+                      if(MessageBox.Show(this,"Скопировать текст сборки в буфер обмена и открыть редактор GitHub? Вставьте его через Ctrl+V и проверьте перед сохранением. Сборка запустится после сохранения в main.","Сборка в GitHub",MessageBoxButtons.YesNo)!=DialogResult.Yes)return;
+                      Clipboard.SetText(File.ReadAllText(At("kit/kyty-v119.yml")));
+                      Process.Start("https://github.com/levsha583/kityPs5YoteiVODKA/new/main?filename=.github%2Fworkflows%2Fkyty-v119.yml");
+                      state.Text="Текст скопирован. После сохранения откройте Actions в GitHub.";
+                      return;
+                  }
+                  using(var d=new SaveFileDialog{FileName="Kyty-V119-Windows.zip",Filter="ZIP|*.zip",RestoreDirectory=true}) {
+                      if(d.ShowDialog(this)!=DialogResult.OK) return;
+                      if(File.Exists(d.FileName)) throw new IOException("Укажите новое имя файла.");
+                      string tmp=d.FileName+"."+Guid.NewGuid().ToString("N")+".tmp";
+                      try {Trial.Pack(Root,tmp); File.Move(tmp,d.FileName);}
+                      finally {if(File.Exists(tmp))File.Delete(tmp);}
+                      state.Text="ZIP готов. Игра, настройки, кэш, журналы и сохранения исключены.";
+                  }
+              }
+              public Launcher() {
+                  Text="Kyty   /   Ghost of Yōtei     •     V119 Experimental";
+                  StartPosition=FormStartPosition.CenterScreen; MaximizeBox=false; FormBorderStyle=FormBorderStyle.FixedSingle;
+                  BackColor=Ink; ForeColor=Color.White; Font=new Font("Segoe UI",10);
+                  AutoScaleMode=AutoScaleMode.Dpi; AutoScaleDimensions=new SizeF(96,96);
+                  ClientSize=new Size(740,548); AllowDrop=true;
+                  TextAt("KYTY    /    V119                                    WINDOWS  x64    •    VULKAN",26,12,690,24,10,Gold);
+                  TextAt("Ghost of Yōtei",24,36,690,56,25,Color.White);
+                  profile=Put(new CheckBox{Text="Диагностика BDA",Checked=false,ForeColor=Gold},506,46,210,34);
+                  path=TextAt("",27,92,682,30,10,Pale);
+                  add=ActionAt("Добавить игру",28,130,180,delegate{
+                      using(var d=new FolderBrowserDialog{Description="Папка игры с eboot.bin и sce_sys",ShowNewFolderButton=false})
+                          if(d.ShowDialog(this)==DialogResult.OK) Choose(d.SelectedPath);
+                  });
+                  archive=ActionAt("Файл .zar / eboot.bin",218,130,202,delegate{
+                      string f=Browse("Игра|*.zar;eboot.bin"); if(f!=null)Choose(f);
+                  });
+                  import=ActionAt("Импорт .kyhints и компиляция",430,130,282,delegate{
+                      string f=Browse("Список шейдеров|*.kyhints"); if(f!=null){hints=f;Run(1);}
+                  });
+                  TextAt("КЛАВИАТУРА И МЫШЬ     /     EN",28,188,410,23,10,Gold);
+                  TextAt("WASD   Движение       Пробел   ✕       C   ○       F   □       E   △       Стрелки   Меню",28,216,690,26,10,Color.White);
+                  TextAt("F7   Камера мышью вкл / выкл       ЛКМ   R2       ПКМ   L2       Q / R   L1 / R1",28,244,690,26,10,Color.White);
+                  sense=TextAt("Чувствительность   1,0",28,286,208,30,10,Pale);
+                  speed=Put(new TrackBar{Minimum=1,Maximum=50,Value=10,TickStyle=TickStyle.None,AutoSize=false},238,288,215,30);
+                  speed.ValueChanged+=delegate{sense.Text="Чувствительность   "+(speed.Value/10.0).ToString("0.0");};
+                  amd=Put(new CheckBox{Text="Процессор AMD",Checked=(Environment.GetEnvironmentVariable("PROCESSOR_IDENTIFIER")??"").Contains("AuthenticAMD")},506,283,200,34);
+                  compile=ActionAt("Скомпилировать шейдеры",28,338,300,delegate{hints="";Run(1);});
+                  play=ActionAt("Играть",339,338,373,delegate{Run(2);},true);
+                  progress=Put(new ProgressBar(),28,397,684,6);
+                  state=TextAt("",28,410,684,46,10,Pale);
+                  build=ActionAt("Собрать на ПК",28,475,167,delegate{
+                      if(MessageBox.Show(this,"Нужны Visual Studio 2022 C++ с Clang, Git, CMake, Ninja и glslang. Зависимости будут скачаны из GitHub. Продолжить?","Сборка V119",MessageBoxButtons.YesNo)==DialogResult.Yes)Run(0);
+                  });
+                  show=ActionAt("Журнал",28,475,167,ShowLog);
+                  pack=ActionAt("Создать ZIP",205,475,151,Package);
+                  ActionAt("Инструкция",366,475,159,delegate{Process.Start(Path.Combine(Environment.SystemDirectory,"notepad.exe"),"\""+At("README.txt")+"\"");});
+                  stop=ActionAt("Остановить",535,475,177,delegate{
+                      if(child!=null&&!child.HasExited){child.StandardInput.WriteLine("quit");child.StandardInput.Flush();stop.Enabled=false;state.Text="Сохранение…";}
+                  });
+                  DragEnter+=delegate(object s,DragEventArgs e){if(!busy&&e.Data.GetDataPresent(DataFormats.FileDrop))e.Effect=DragDropEffects.Copy;};
+                  DragDrop+=delegate(object s,DragEventArgs e){try{if(!busy)Choose(((string[])e.Data.GetData(DataFormats.FileDrop))[0]);}catch(Exception ex){Error(ex.Message);}};
+                  FormClosing+=delegate(object s,FormClosingEventArgs e){if(busy){e.Cancel=true;Error("Сначала закройте игру или дождитесь окончания операции.");}else try{Save();}catch{}};
+                  if(File.Exists(At("local-settings.txt"))) {
+                      string[] a=File.ReadAllLines(At("local-settings.txt")); int n;
+                      if(a.Length==3 && int.TryParse(a[1],out n)&&n>=1&&n<=50) {game=a[0];speed.Value=n;amd.Checked=a[2]=="1";}
+                  }
+                  UpdateButtons();
+                  state.Text=Ready?"Добавьте игру. Если кэш пуст, начните с «Играть».":"Нажмите «Сборка в GitHub». После сборки скачайте ZIP из Releases.";
+                  refresh.Interval=400;
+                  refresh.Tick+=delegate{
+                      if(session==null||!stop.Enabled)return;
+                      lock(session){
+                          state.Text=session.Phase;
+                          if(session.Total>0){progress.Style=ProgressBarStyle.Blocks;progress.Value=(int)Math.Min(100,100L*session.Done/session.Total);}
+                      }
+                  };
+              }
+              void Run(int mode) {
+                  if(busy)return;
+                  Save();
+                  ProcessStartInfo info;
+                  string launchHash=mode==0?null:Trial.VerifyBuild(Root);
+                  if(mode==0) {
+                      info=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"cmd.exe"),"/d /c kit\\Build.cmd");
+                      info.WorkingDirectory=Root; info.UseShellExecute=false; info.CreateNoWindow=true;
+                      info.RedirectStandardOutput=info.RedirectStandardError=true;
+                  } else info=Trial.Start(Root,game,hints,mode==1,speed.Value,amd.Checked,profile.Checked);
+                  busy=true; session=new Session{Profile=mode==2&&profile.Checked}; UpdateButtons();
+                  progress.Style=ProgressBarStyle.Marquee; stop.Visible=mode==1; stop.Enabled=mode==1;
+                  state.Text=mode==0?"Сборка эмулятора. Подробности в build.log…":mode==1?"Подготовка…":"Игра запущена. Для камеры нажмите F7 в окне игры.";
+                  if(mode==1) refresh.Start();
+                  var p=new Process{StartInfo=info}; child=p;
+                  new Thread(delegate(){
+                      string msg="";
+                      try{
+                          string log=At(mode==0?"build.log":"last-run.log");
+                          using(var w=new StreamWriter(log,false,Encoding.UTF8)){
+                              long bytes=0;
+                              DataReceivedEventHandler receive=delegate(object s,DataReceivedEventArgs e){
+                                  if(e.Data==null)return;
+                                  lock(session){
+                                      session.Line(e.Data);
+                                      if(bytes<4000000)try{w.WriteLine(e.Data);bytes+=e.Data.Length+2;}catch(IOException){bytes=4000000;}
+                                  }
+                              };
+                              p.OutputDataReceived+=receive;p.ErrorDataReceived+=receive;
+                              p.Start();p.BeginOutputReadLine();p.BeginErrorReadLine();p.WaitForExit();
+                          }
+                          int code=p.ExitCode;
+                          if(mode==0) msg=code==0&&Ready?"Эмулятор готов. Добавьте игру или создайте ZIP для друга.":"Сборка не завершена. Откройте build.log и инструкцию.";
+                          else if(mode==1) msg=session.Summary(code);
+                          else {
+                              string result="Result-V119-"+DateTime.Now.ToString("yyyyMMdd-HHmmss-fff")+".txt";
+                              File.WriteAllText(At(result),session.Report(code,launchHash));
+                              msg=(code==0?"Игра закрыта. ":"Код выхода "+code+". Проверьте журнал. ")+result;
+                          }
+                      }catch(Exception ex){msg=ex.Message;}
+                      BeginInvoke((Action)delegate{refresh.Stop();child=null;p.Dispose();busy=false;UpdateButtons();state.Text=msg;});
+                  }).Start();
+              }
+              [STAThread] public static int Main(string[] args) {
+                  try{
+                      if(args.Length==1 && args[0]=="--stamp-v119"){
+                          Trial.VerifyBuild(Root,true); return 0;
+                      }
+                      if(args.Length==1 && args[0]=="--ui-test"){
+                          Application.EnableVisualStyles();
+                          Application.SetCompatibleTextRenderingDefault(false);
+                          using(var f=new Launcher()){
+                              f.Show(); Application.DoEvents();
+                              if(f.profile.Checked || !f.profile.Enabled || !f.add.Enabled || !f.archive.Enabled || f.play.Enabled || f.compile.Enabled || f.build.Visible==Ready || f.show.Visible!=Ready) return 8;
+                              f.Hide();
+                          }
+                          return 0;
+                      }
+                      if(args.Length==1 && args[0]=="--pack-ci"){
+                          if(!Ready)return 6;
+                          Trial.Pack(Root,At("Kyty-V119-Windows.zip")); return 0;
+                      }
+                      if(args.Length==1 && args[0]=="--self-test"){
+                          if(Trial.Map.Length!=27||Trial.Map.Select(x=>x.Split('=')[1]).Distinct().Count()!=27)return 2;
+                          var session=new Session();session.Line("PRECOMPILE_DONE status=complete done=1 total=1 compiled=1 elapsed_s=1 saved=1");
+                          if(!session.Complete || session.Done!=1)return 3;
+                          if(Ready)Trial.VerifyBuild(Root);
+                          if(Ready && Trial.Included.Any(f=>!File.Exists(At(f))))return 4;
+                          return 0;
+                      }
+                      bool first;
+                      using(var guard=new Mutex(true,"KytyFriendV119",out first)){
+                          if(!first){MessageBox.Show("Лаунчер уже открыт.");return 1;}
+                          Application.EnableVisualStyles();
+                          Application.SetCompatibleTextRenderingDefault(false);
+                          using(var file=new FileStream(At("write-test-"+Guid.NewGuid().ToString("N")),FileMode.CreateNew,FileAccess.Write,FileShare.None,1,FileOptions.DeleteOnClose)){}
+                          Application.Run(new Launcher());
+                      }
+                      return 0;
+                  }catch(Exception ex){if(args.Length>0){Console.Error.WriteLine(ex);return 7;}MessageBox.Show(ex.Message+"\nРаспакуйте весь ZIP в отдельную папку с правом записи.","Kyty");return 1;}
+              }
+          }
+          '@ | Add-Content -LiteralPath kit/Launcher.cs -Encoding utf8
+      - name: Write kit/Build.cmd
+        shell: pwsh
+        run: |
+          @'
+          @echo off
+          setlocal EnableExtensions DisableDelayedExpansion
+          pushd "%~dp0.." || exit /b 1
+          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          if not exist "%VSWHERE%" goto :missing
+          set "VSROOT="
+          for /f "usebackq tokens=*" %%V in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%V"
+          if not defined VSROOT goto :missing
+          set "VSCMD_START_DIR=%CD%"
+          call "%VSROOT%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 2
+          cd /d "%~dp0.." || exit /b 1
+          set "PATH=%ProgramFiles%\LLVM\bin;%VSROOT%\VC\Tools\Llvm\x64\bin;%PATH%"
+          if defined VULKAN_SDK set "PATH=%VULKAN_SDK%\Bin;%PATH%"
+          for %%T in (git cmake ctest ninja clang-cl lld-link) do where %%T || goto :missing
+          where glslangValidator || where glslang || goto :missing
+          set "GIT_TERMINAL_PROMPT=0"
+          set "GIT_CONFIG_COUNT=1"
+          set "GIT_CONFIG_KEY_0=core.longpaths"
+          set "GIT_CONFIG_VALUE_0=true"
+          if not exist "_work" mkdir "_work"
+          if not exist "_work\src\.git" (
+            git clone --branch v119 --no-tags "kit\V119.bundle" "_work\src" || exit /b 3
+          )
+          set "TREE="
+          git -C "_work\src" rev-parse HEAD: > "_work\tree.txt" || exit /b 4
+          set /p TREE=<"_work\tree.txt"
+          if /i not "%TREE%"=="4a48ba5e1c05a1aae7728949f6bf270e695813cd" exit /b 4
+          git -C "_work\src" submodule update --init --recursive --depth 1 --jobs 3 || exit /b 5
+          git -C "_work\src" diff-index --quiet HEAD -- || exit /b 6
+          cmake -S _work\src -B _work\build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DKYTY_BUILD_LAUNCHER=OFF -DKYTY_ENABLE_THINLTO=ON -DKYTY_PGO_MODE=OFF -DBUILD_TESTING=ON || exit /b 7
+          cmake --build _work\build --parallel 2 --target kyty_emulator gpu_pipeline_tests build_flags_tests gpu_stage_cores_tests pipeline_fast_first_tests stall_watchdog_tests host_input_tests || exit /b 8
+          ctest --test-dir _work\build -C Release --output-on-failure --no-tests=error -R "^(gpu_pipeline|build_flags|gpu_stage_cores|pipeline_fast_first|stall_watchdog|host_input)$" || exit /b 9
+          if not exist "_work\build\kytyGitVersion.h" exit /b 10
+          findstr /i /c:"dirty" /c:"unknown" "_work\build\kytyGitVersion.h" >nul && exit /b 10
+          "_work\build\kyty_emulator.exe" --help >"_work\help.txt" || exit /b 11
+          for %%O in (--precompile-only --keymap --shader-cache --import-hints) do findstr /c:"%%O" "_work\help.txt" >nul || exit /b 12
+          copy /y "_work\src\3rdparty\winpthread\bin\libwinpthread-1.dll" "." >nul || exit /b 13
+          copy /y "_work\build\_deps\opus-src\COPYING" "LICENSES\opus.txt" >nul || exit /b 13
+          copy /y "_work\src\3rdparty\SDL3\LICENSE.txt" "LICENSES\SDL.txt" >nul || exit /b 13
+          copy /y "_work\build\kyty_emulator.exe" "kyty_emulator.exe" >nul || exit /b 14
+          start "" /wait "Launcher.exe" --stamp-v119
+          if errorlevel 1 exit /b 15
+          if not exist "V119.sha256" exit /b 15
+          echo Kyty V119 ready.
+          exit /b 0
+          :missing
+          echo Install VS C++ with Clang, Git, CMake, Ninja and Vulkan SDK. See kit\BUILD.txt
+          exit /b 20
+          '@ | Set-Content -LiteralPath kit/Build.cmd -Encoding utf8
+      - name: Write README.txt
+        shell: pwsh
+        run: |
+          @'
+          KYTY    /    GHOST OF YŌTEI    /    V119
+
+          Экспериментальная сборка V119 на базе Fast. Распакуйте в новую папку.
+          Откройте Launcher.exe. Для обычной игры оставьте диагностику выключенной.
+          Прирост FPS в этой сборке не подтверждён.
+
+          Для игры нужны Windows 10/11 x64, CPU с AVX2, BMI2 и FMA, видеокарта
+          с Vulkan 1.3 и актуальным драйвером. Ориентир по памяти — 32 ГБ ОЗУ.
+          Нужна своя подготовленная копия игры. Ориентир — версия 2.002.
+          В комплекте нет игры, ключей, сохранений или чужого кэша.
+
+          Если есть kyty_emulator.exe, переходите прямо к шагу 1.
+          Если это комплект для сборки, нажмите «Сборка в GitHub». Содержимое
+          kit\kyty-v119.yml попадёт в буфер обмена, откроется редактор GitHub.
+          Войдите в аккаунт с правом записи в levsha583/kityPs5YoteiVODKA.
+          Проверьте путь .github/workflows/kyty-v119.yml в ветке main. Вставьте
+          текст Ctrl+V и проверьте перед Commit changes. Файл будет виден в репозитории.
+          Если файл уже есть, повторно создавать его не нужно. Откройте Actions,
+          Kyty V119 Windows и запустите Run workflow, если сборка ещё не идёт.
+          После успешной сборки скачайте Kyty-V119-Windows.zip из Releases.
+          Альтернатива — «Собрать на ПК». Требования в kit\BUILD.txt.
+
+          1. Распакуйте весь ZIP в отдельную папку, например D:\KytyV119.
+             Откройте Launcher.exe. Запуск от администратора не требуется.
+          2. Нажмите «Добавить игру». Укажите каталог с eboot.bin и sce_sys
+             или перетащите его на окно. Можно выбрать и файл .zar.
+          3. Если у вас есть совместимый .kyhints, нажмите «Импорт .kyhints
+             и компиляция». Без него начните с «Играть». При первом прохождении
+             новых сцен возможны рывки. Закройте игру штатно. Кнопка «Скомпилировать
+             шейдеры» обработает известные игре записи. При остановке дождитесь
+             сохранения. Не удаляйте _PipelineCache. Кэш зависит от ПК.
+          4. «Играть». Включите английскую раскладку и нажмите F7 в окне игры.
+             Повторное нажатие F7 освобождает курсор. F2 показывает показатели.
+
+          WASD — движение. Стрелки — меню. Пробел — крестик, C — круг,
+          F — квадрат, E — треугольник. Enter — Options. Shift — L3.
+          Мышь — правый стик с F7. I/J/K/L — запасное управление камерой.
+          Левая кнопка — R2, правая — L2, средняя — R3. Q и R — L1 и R1.
+          Tab и Backspace — две стороны сенсорной панели. F6 — режим рисования
+          мышью на панели. Выключите его после жеста. G — переключатель гироскопа.
+          F11 — полноэкранный режим. Геймпад также можно использовать.
+          Для прохода к кат-сцене подтвердите меню пробелом, идите вперёд
+          к цели и нажмите ЛКМ при подсказке R2.
+
+          Для отдельной проверки включите «Диагностика BDA» и повторите тот же
+          маршрут два раза. Эта опция добавляет нагрузку при измерении. Отчёт
+          содержит числа вызовов и время по хешам программ. Он не содержит
+          исходные данные шейдеров и пути игры. Отправка не автоматическая.
+
+          После игры перешлите только Result-V119-*.txt. Укажите отдельно модель CPU,
+          GPU, объём памяти и сцену. Отчёт содержит интервалы всего сеанса, включая
+          меню, последнюю зарегистрированную поверхность видео, FPS и p99.
+          Это ручной тест. Его нельзя напрямую сравнивать с маршрутом 105 секунд.
+          Чтобы оценить кэш, повторите тот же участок после прогрева.
+          Настройки и пути хранятся локально. Не отправляйте журналы, папку игры
+          или сохранения. «Создать ZIP» собирает чистый комплект по списку файлов.
+          '@ | Set-Content -LiteralPath README.txt -Encoding utf8
+      - name: Write kit/BUILD.txt
+        shell: pwsh
+        run: |
+          @'
+          Kyty V119 • самостоятельная сборка для Windows x64
+
+          В рабочем комплекте эти инструменты игроку не нужны.
+          Для сборки на своём ПК нужны Visual Studio 2022 Build Tools с C++ и Clang,
+          Git, CMake 3.24+, Ninja, glslangValidator с поддержкой -Os из Vulkan SDK.
+          Распакуйте в короткий путь с правом записи, например D:\KytyV119.
+          Откройте Launcher.exe и нажмите «Собрать на ПК» или запустите kit\Build.cmd.
+          Подмодули Git и библиотеки CMake загружаются из публичных репозиториев.
+          При сбое см. build.log. Устранив причину, повторите сборку в чистой папке.
+          Для пересборки лаунчера из этой папки в cmd используйте одну строку
+          "%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /out:..\Launcher.exe Launcher.cs
+
+          Исходники эмулятора находятся в снимке Git без истории.
+          git clone -b v119 kit\V119.bundle src
+          git -C src submodule update --init --recursive --depth 1
+          Оригинал https://github.com/levsha583/kityPs5YoteiVODKA
+          Исходный коммит 56e746fd1565e49af3bb1fa213f52d3549780782
+          Патч kit/V119.diff изменяет только renderComputeTrace.cpp.
+          Дерево после патча 4a48ba5e1c05a1aae7728949f6bf270e695813cd
+          src, tests и CMakeLists.txt соответствуют V119 8389979.
+          Release с ThinLTO без лабораторного профиля PGO. Нет Qt и мода 1080p.
+          В диагностическом режиме KYTY_V119_COST=1 и KYTY_TRACE_DISPATCH_CENSUS=1.
+          KYTY_FAST_VERIFY_CACHE=1 KYTY_V110_SIZES=0
+          KYTY_V72_VERTEX=1 KYTY_V73_FAST=1 KYTY_V73_BATCH=0 KYTY_WEAVE=0
+          KYTY_INVALIDATE_BACKLOG=0. Как в Fast, KYTY_PERF_DRAW_BATCHING=1 нужен
+          для отслеживания привязок. Экспериментальный KYTY_V73_BATCH выключен.
+          Тесты CTest при сборке — gpu_pipeline, build_flags, gpu_stage_cores,
+          pipeline_fast_first, stall_watchdog и host_input.
+          Условия распространения см. LICENSE и LICENSES. Сохраняйте исходники
+          и уведомления в передаваемом комплекте.
+          '@ | Set-Content -LiteralPath kit/BUILD.txt -Encoding utf8
+      - name: Write KitTests.cs
+        shell: pwsh
+        run: |
+          @'
+          using System;
+          using System.Linq;
+          using System.IO;
+          using System.IO.Compression;
+          using System.Globalization;
+          class KitTests {
+              static int count;
+              static void Test(bool ok,string name){if(!ok)throw new Exception(name); count++;}
+              public static void Main(){
+                  string t=Directory.CreateDirectory(Path.Combine(Path.GetTempPath(),"Kyty test "+Guid.NewGuid().ToString("N"))).FullName;
+                  try{
+                      CultureInfo.DefaultThreadCurrentCulture=CultureInfo.GetCultureInfo("ru-RU");
+                      var game=Directory.CreateDirectory(Path.Combine(t,"Ётей & тест","Игра")).FullName;
+                      var parent=Path.GetDirectoryName(game);
+                      var elf=Path.Combine(game,"eboot.bin");
+                      File.WriteAllText(elf,"");
+                      Test(!Trial.Valid(game),"invalid");
+                      Directory.CreateDirectory(Path.Combine(game,"sce_sys"));
+                      Test(Trial.Resolve(game)==game,"direct folder");
+                      Test(Trial.Resolve(parent)==game,"nested");
+                      Test(Trial.Resolve(elf)==game,"eboot");
+                      var zar=Path.Combine(t,"archive.ZAR");File.WriteAllText(zar,"");
+                      Test(Trial.Valid(zar),"archive");
+                      var other=Directory.CreateDirectory(Path.Combine(parent,"Other")).FullName;
+                      Directory.CreateDirectory(Path.Combine(other,"sce_sys"));File.WriteAllText(Path.Combine(other,"eboot.bin"),"");
+                      try{Trial.Resolve(parent);Test(false,"ambiguous");}catch(IOException){Test(true,"ambiguous");}
+                      Environment.SetEnvironmentVariable("KYTY_PAD_SCRIPT","private");
+                      Environment.SetEnvironmentVariable("KYTY_V73_BATCH","1");
+                      Environment.SetEnvironmentVariable("KYTY_V119_COST","1");
+                      Environment.SetEnvironmentVariable("KYTY_TRACE_DISPATCH_CENSUS","1");
+                      Environment.SetEnvironmentVariable("KYTY_V110_SIZES","1");
+                      var q=Trial.Start(t,game,null,false,15,false);
+                      Test(q.Arguments.Contains("--game \""+game+"\""),"quoted path");
+                      Test(!q.UseShellExecute && !q.Arguments.Contains("--precompile") && q.Arguments.Contains("--shader-cache"),"play");
+                      Test(!q.EnvironmentVariables.ContainsKey("KYTY_PAD_SCRIPT")&&q.EnvironmentVariables["KYTY_V73_BATCH"]=="0"&&q.EnvironmentVariables["KYTY_WEAVE"]=="0","environment");
+                      Test(q.EnvironmentVariables["KYTY_V73_FAST"]=="1"&&q.EnvironmentVariables["KYTY_PERF_DRAW_BATCHING"]=="1"&&q.EnvironmentVariables["KYTY_TRACE_FRAMETIME"]=="1","fast");
+                      Test(q.Arguments.Contains("MouseSensitivity=1.5")&&Trial.Map.All(x=>q.Arguments.Contains("--keymap \""+x+"\"")),"keymap");
+                      Test(!q.EnvironmentVariables.ContainsKey("KYTY_V119_COST")&&!q.EnvironmentVariables.ContainsKey("KYTY_TRACE_DISPATCH_CENSUS")&&q.EnvironmentVariables["KYTY_V110_SIZES"]=="0"&&q.EnvironmentVariables["KYTY_V107_AUDIT"]=="0","trial env");
+                      var h=Path.Combine(t,"My hints.kyhints");File.WriteAllText(h,"");
+                      var profile=Trial.Start(t,game,null,false,15,false,true);
+                      Test(profile.EnvironmentVariables["KYTY_V119_COST"]=="1" && profile.EnvironmentVariables["KYTY_TRACE_DISPATCH_CENSUS"]=="1","diagnostic on");
+                      Test(profile.Arguments==q.Arguments,"profile gameplay flags");
+                      var k=Trial.Start(t,zar,h,true,12,true,true);
+                      Test(!k.EnvironmentVariables.ContainsKey("KYTY_V119_COST")&&!k.EnvironmentVariables.ContainsKey("KYTY_TRACE_DISPATCH_CENSUS"),"precompile trial");
+                      Test(k.Arguments.Contains("--import-hints \""+h+"\"")&&k.Arguments.Contains("--amd-cpu")&&k.Arguments.Contains("--precompile-only")&&!k.Arguments.Contains("--keymap"),"hints");
+                      Test(!Trial.Start(t,game,"",true,10,false).Arguments.Contains("--import-hints"),"local");
+                      try{Trial.Start(t,game,elf,true,10,false);Test(false,"reject wrong file");}catch(IOException){Test(true,"reject wrong file");}
+                      var s=new Session();
+                      s.Line("PRECOMPILE_START total=14 compute=3 graphics=11 cached=8 suspects=0 threads=4 old_journals=0");
+                      s.Line("PRECOMPILE_PROGRESS phase=compile done=10 total=14 compute=3/3");
+                      Test(s.Cached==8&&s.Done==10&&s.Total==14&&!s.Complete,"progress");
+                      s.Line("PRECOMPILE_DONE status=complete done=14 total=14 compiled=14 elapsed_s=4 saved=1");
+                      Test(s.Complete&&s.Summary(0).Contains("Готово"),"done");
+                      s.Line("PRECOMPILE_HINTS_IGNORED");Test(s.Summary(0).Contains("не подошли"),"incompatible");
+                      s=new Session();s.Line("PRECOMPILE_DONE status=complete done=0 total=0 compiled=0 elapsed_s=0 saved=1");
+                      Test(s.Summary(0).Contains("пуст"),"empty");
+                      Test(!s.Summary(3).Contains("Готово")&&!s.Summary(4).Contains("Готово"),"cancel/error");
+                      s=new Session();Test(!s.Summary(0).Contains("Готово"),"missing status");
+                      s.Line("private string "+game);s.Line("VIDEOOUT_REGISTER set=1 start=0 count=2 format=0x123 hdr=0 3840x2160 pitch=3840");
+                      s.Line("FRAMETIME frame=1 ms=0.0");
+                      for(int i=2;i<100;i++)s.Line("FRAMETIME frame="+i+" ms=100.0");
+                      s.Line("FRAMETIME frame=100 ms=200.0");s.Line("FRAMETIME frame=101 ms=300.0");
+                      var r=s.Report(0,"test");
+                      Test(r.Contains("intervals=100")&&r.Contains("fps=9.709")&&r.Contains("p99_ms=200.0"),"rates");
+                      Test(r.Contains("ge200=2")&&r.Contains("gt250=1")&&r.Contains("3840x2160")&&!r.Contains(game),"privacy");
+                      var probe=new Session{Profile=true};
+                      string row="V119 row=1 2 0 039ed97b41485281 10 10 50 50";
+                      s.Line(row);Test(!s.Report(0,"test").Contains(row),"normal report");
+                      probe.Line(row);
+                      Test(probe.Report(0,"test").Contains("bda_capture=empty"),"incomplete");
+                      probe.Line("PERF dispatch_census cs=0xdeadbeef "+game);
+                      probe.Line("V119 check=1 2 10 10 50");
+                      probe.Line("V119 end=1 100 140 1 50");
+                      string captured=probe.Report(0,"test");
+                      Test(captured.Contains("KYTY_V119_COST=1") && captured.Contains("bda_windows=1") && captured.Contains(row),"captured");
+                      Test(!captured.Contains("deadbeef")&&!captured.Contains(game),"no addresses");
+                      probe.Line(row+" "+game);
+                      Test(probe.Report(0,"test").Contains("bda_capture=invalid")&&!probe.Report(0,"test").Contains(row),"reject contaminated stream");
+                      foreach(var f in Trial.Included){
+                          string p=Path.Combine(t,f); Directory.CreateDirectory(Path.GetDirectoryName(p));File.WriteAllText(p,"fixture");
+                      }
+                      File.WriteAllText(Path.Combine(t,"local-settings.txt"),game);
+                      string dest=Path.Combine(t,"output.zip");
+                      var exe=Path.Combine(t,"kyty_emulator.exe");
+                      try{Trial.VerifyBuild(t,true);Test(false,"old exe");}catch(IOException){Test(true,"old exe");}
+                      File.WriteAllText(exe,new string('x',65530)+"KYTY_V119_COST\0");
+                      var signature=Trial.VerifyBuild(t,true);
+                      Test(signature==Trial.VerifyBuild(t),"marker on chunk boundary");
+                      File.AppendAllText(exe,"unexpected");
+                      try{Trial.Pack(t,dest);Test(false,"mixed exe");}catch(IOException){Test(!File.Exists(dest),"mixed exe");}
+                      Trial.VerifyBuild(t,true);
+                      Test(r.Contains("V119 8389979")&&r.Contains("KYTY_V119_COST=0"),"report");
+                      Trial.Pack(t,dest);
+                      using(var z=ZipFile.OpenRead(dest)) {
+                          Test(z.Entries.Select(a=>a.FullName).SequenceEqual(Trial.Included),"pack");
+                          Test(!z.Entries.Any(a=>a.FullName.Contains("settings")||a.FullName.Contains("eboot")||a.FullName.Contains("hints")),"no leaks");
+                      }
+                      try{Trial.Pack(t,dest);Test(false,"no overwrite");}catch(IOException){Test(true,"no overwrite");}
+                      Console.WriteLine("PASS {0} launcher checks",count);
+                  }finally{Directory.Delete(t,true);}
+              }
+          }
+          '@ | Set-Content -LiteralPath KitTests.cs -Encoding utf8
+      - name: Compile and test launcher
+        shell: pwsh
+        run: |
+          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /out:Launcher.exe kit\Launcher.cs
+          if ($LASTEXITCODE -ne 0) { throw 'Launcher build' }
+          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:exe /main:KitTests /platform:x64 /optimize+ /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /out:KitTests.exe kit\Launcher.cs KitTests.cs
+          if ($LASTEXITCODE -ne 0) { throw 'Test build' }
+          & .\KitTests.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Launcher tests' }
+          $p = Start-Process .\Launcher.exe -ArgumentList '--self-test' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw 'Launcher self-test' }
+          $p = Start-Process .\Launcher.exe -ArgumentList '--ui-test' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw 'WinForms smoke test' }
+      - name: Build V119 8389979 and run six CTests
+        shell: cmd
+        run: |
+          call kit\Build.cmd
+          exit /b %errorlevel%
+      - name: Pack and test the exact distribution
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $p = Start-Process .\Launcher.exe -ArgumentList '--pack-ci' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw 'Packing failed' }
+          Expand-Archive Kyty-V119-Windows.zip -DestinationPath dist
+          Push-Location dist
+          $p = Start-Process .\Launcher.exe -ArgumentList '--self-test' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw 'Packaged launcher failed' }
+          $p = Start-Process .\Launcher.exe -ArgumentList '--ui-test' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw 'WinForms smoke test' }
+          & .\kyty_emulator.exe --help
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged emulator failed' }
+          Get-FileHash Launcher.exe,kyty_emulator.exe
+          Pop-Location
+          $clean = Expand-Archive Kyty-V119-Windows.zip -DestinationPath portable -PassThru
+          if (!(Test-Path portable/kyty_emulator.exe)) { throw 'Missing emulator' }
+      - name: Check the portable ZIP
+        id: verify
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = 'Kyty-V119-Windows.zip'
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+      - name: Save tested ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kyty-V119-Windows
+          path: Kyty-V119-Windows.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+  release:
+    needs: v119
+    if: github.repository == 'levsha583/kityPs5YoteiVODKA' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Kyty-V119-Windows
+      - name: Verify archive before publishing
+        env:
+          EXPECTED: ${{ needs.v119.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          zip=Kyty-V119-Windows.zip
+          [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$EXPECTED" "$zip" > "$zip.sha256"
+          sha256sum -c "$zip.sha256"
+          unzip -tq "$zip"
+          for name in Launcher.exe kyty_emulator.exe V119.sha256 kit/V119.diff kit/V119.bundle README.txt; do
+            unzip -Z1 "$zip" | grep -Fx "$name"
+          done
+      - name: Publish experimental release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          zip=Kyty-V119-Windows.zip
+          tag=v119-experimental
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            tag="v119-experimental-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          fi
+          gh release create "$tag" "$zip" "$zip.sha256" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --prerelease --title 'Kyty V119 Experimental · Windows x64' \
+            --notes 'Скачайте Kyty-V119-Windows.zip и распакуйте в новую папку. Откройте Launcher.exe и нажмите «Добавить игру». Нужна собственная подготовленная копия игры. Для камеры мышью нажмите F7. Диагностика BDA выключена по умолчанию. Результаты теста сохраняются локально в Result-V119-*.txt. Прирост FPS не подтверждён. Исходники эмулятора и лицензии входят в ZIP.'
+          echo "### [Скачать Kyty V119 для Windows](https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$zip)" >> "$GITHUB_STEP_SUMMARY"
